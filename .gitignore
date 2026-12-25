@@ -1,0 +1,14 @@
+# Game data. Quake's files belong to id Software and never go in this repo.
+*.pak
+*.PAK
+# Made from the game data by tools/satmap
+*.SAT
+# Build output
+*.o
+*.d
+*.elf
+engine/build/
+saturn/game.*
+saturn/build_log.txt
+saturn/cd/0.bin
+__pycache__/

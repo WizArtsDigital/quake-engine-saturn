@@ -1,0 +1,192 @@
+Changes to id Software's original source files
+
+2026-12-22  src/quakedef.h
+  MINIMUM_MEMORY lowered from 0x550000 to 0x200000 and made overridable
+  at build time. The original floor was sized for id's maps on a PC.
+
+2026-12-22  src/quakedef.h
+  GAMENAME changed from id1 to game. The engine now looks for its data
+  in a folder named game.
+
+2026-12-22  src/common.c
+  COM_CheckRegistered skips the shareware/registered check when built
+  with SATURN_PORT. That check belongs to id's own game.
+
+2026-12-22  src/sv_main.c
+  SV_CreateBaseline no longer looks up id's player model by name when
+  built with SATURN_PORT. The engine stopped with an error without it.
+
+2026-12-23  src/model.h, src/model.c
+  Every level plane now also carries a fixed-point copy of itself
+  (normal in 2.30, distance in 16.16), filled in when the level loads.
+
+2026-12-23  src/world.c
+  Fixed-point versions of SV_RecursiveHullCheck and SV_HullPointContents
+  added and used by default. The float originals are kept in the file,
+  compiled only for the reference and compare builds. The box hull used
+  for object-against-object collision gets fixed-point planes too.
+
+2026-12-24  src/sv_phys.c
+  Fixed-point versions of SV_CheckVelocity, ClipVelocity, SV_FlyMove,
+  SV_AddGravity, SV_Physics_Toss and SV_Physics_Step added and used by
+  default. The float originals are kept in the file, compiled only for
+  the reference build (SATURN_FLOAT_PHYSICS).
+  The fixed SV_Physics_Step does not play id's landing sound by file
+  name. That is left for the game script.
+
+2026-12-24  src/sv_phys.c, src/world.c
+  The converted routines now cross between float and fixed point with the
+  bit-level helpers in fixed.h, and test floats (zero, one, positive) the
+  same way. SV_Physics works out the frame length once per frame.
+  SV_FlyMove keeps its float signature for unconverted callers and hands
+  off to SV_FlyMoveFrac.
+
+Files added by this project
+2026-12-24  tests/test_fixed.c  checks the float/fixed conversions
+2026-12-23  src/fixed.h        fixed-point number formats and helpers
+2026-12-22  host/sys_host.c   PC system layer for the headless build
+2026-12-22  Makefile          build file
+
+Files not carried over from WinQuake
+  Platform drivers for DOS, Windows, Linux, Sun and NeXT, and all x86
+  assembly. The engine runs on its C code paths with the null video,
+  sound, CD and input drivers.
+
+----------------------------------------------------------------------
+Dec 24, 2026 - First Saturn build of the engine core (E1M1 boot disc)
+----------------------------------------------------------------------
+Changes to id's files (all marked SATURN PORT in the source):
+  common.c   COM_LoadPackFile: the 128 KB pack directory buffer moved
+             off the stack (the Saturn stack is 16 KB).
+             COM_FindFile: records where the opened file starts inside
+             its pack (com_filebase).
+  host.c     Host_Init: gfx.wad (2D art for the PC screen code) is not
+             loaded under SATURN_PORT.
+  model.c    SATURN_STREAM_BSP: a map is read one lump at a time from
+             the disc instead of loading the whole file first.
+             SATURN_NO_TEXELS: texture pixels are not copied to the heap.
+  sv_phys.c  SV_PushMove: two 600-entry arrays (9.6 KB) made static.
+New files (saturn/boot):
+  main.c         Saturn side (Jo Engine): screen text, disc, RAM cart.
+  sat_sys.c      System layer and console, Quake side.
+  sat_stubs.c    Variables of the parts left out (renderer, client...).
+  sat_stubs2.c   Empty functions of the parts left out.
+  sat_math.c     sin, cos, sqrt, floor, ceil, atan2, fabs.
+  sat_libc.c     sprintf/vsprintf with %f, atof, C library hooks.
+  makefile.txt   Copy of the project makefile.
+Measured on the PC test build (64-bit, E1M1, 23 monsters, 480 frames):
+  smallest heap that works  4.75 MB before, 3.5 MB after these changes
+  results vs original float build  158 of 158 objects identical
+  Quake-side Saturn layer run on the PC with a 4 MB heap: 23 of 23
+  monster positions identical to the reference run.
+Saturn program size (SH-2): 203 KB of the 1 MB program area.
+Test data: PAK0.PAK from Quake shareware v1.01 (id Software). Test
+only, never shipped with our game.
+
+Dec 24, 2026 - first boot in Kronos, first crash, fixed
+  common.c   COM_FileBase rewritten under SATURN_PORT. id's version reads
+             backward past the start of the file name. On the Saturn that
+             overflowed a 32 byte stack buffer while loading progs.dat and
+             the CPU jumped to a bad address (illegal instruction).
+
+Dec 24, 2026 - renderer, first stage (flat-colored world)
+New file:
+  sat_render.c   PVS + BSP walk, clip to the letterboxed view, project,
+                 cut into quads, hand over far to near. Integer math per
+                 vertex. One color per face: texture average color shaded
+                 by the face's average light through id's colormap.
+Changes to id's files:
+  model.h    texture_t gains sat_basecolor (SATURN_PORT).
+  model.c    Mod_LoadTextures records each texture's average color
+             (SATURN_RENDER).
+  host.c     sat_map_serial counts level-memory resets, so the renderer
+             knows when its per-map tables are gone.
+Checked on the PC as pictures (5 views of E1M1, 704x480, 704x360 image):
+  192 to 427 quads per view, 1.2x to 2.0x overdraw of the picture area.
+Not done yet: textures, doors and other moving brushes, monsters,
+tinted light (red, blue), a real player with collision.
+
+Dec 24, 2026 - speed pass on the renderer
+Measured on the Saturn build in Kronos (E1M1 start, 255 faces, 412 quads),
+milliseconds per frame, averaged over 32 frames:
+                          before   after
+  game logic                14      14-15
+  renderer math (build)     35      13
+  handing quads to Jo        5       5
+  Jo Engine frame call       0       0
+  frames per second         18      about 24 (23.7 to 24.3 shown)
+What changed in sat_render.c:
+  - no 64 bit divides (clipping uses a 16 bit fraction and one 32 bit divide)
+  - one divide per corner when projecting, instead of two
+  - faces that do not cross an edge of the view skip clipping
+  - each world vertex is worked out once per frame and shared by its faces
+  - visibility is only redone when the camera enters another leaf
+  - planes square to an axis need no multiply; no decimal math per frame
+main.c: frames last 2 and 3 fields in turn (24 per second), and the VDP1
+  shows only finished pictures (Jo frame rate 2).
+Not changed: Jo Engine's polygon path. At 5 ms it is not the bottleneck.
+
+Dec 24, 2026 - 30 pictures per second
+main.c: every picture lasts exactly 2 fields (30 per second). The game logic
+  runs 15 steps per second, 1/15 s each.
+sat_render.c: divides started early on the SH-2's divider, vertices shared.
+
+Dec 24, 2026 - textures, still on one SH-2
+New files:
+  sat_tex.h             textured drawing for the VDP1, included by sat_render.c
+  tools\satmap          make_satmap.py: cuts a map's faces into four-sided
+                        pieces and writes cd\E1M1.SAT (650 KB)
+How it works: images are 16 colors, cut at run time into a cache in the
+  VDP1's memory. One color table per texture and light level does the light.
+  Pieces near the camera are drawn as 4 x 4 smaller ones.
+  An image new in view starts tiny and blurry and is sharpened when there is
+  time, so walls do not appear as flat color first.
+Changes to id's files:
+  sv_phys.c  SV_Physics does a step in two halves, one per picture, split by
+             measured time (SATURN_RENDER). Same order of entities. Checked
+             over 900 steps: monster positions identical to whole steps.
+  host.c     Host_FrameRest runs the second half.
+main.c: Start turns textures on and off. After 10 seconds without a button a
+  speed test runs: one full turn at 23 places, textured, then flat.
+Measured in Kronos, 2070 pictures each, milliseconds of work per picture
+(a picture has 33.3 ms):
+                              average  worst  late pictures  walls without texture
+  textured, first version        27     112    104 (5.0%)      63 per picture
+  flat, first version            24      57     79 (3.8%)
+  textured, now                  26     108     70 (3.4%)       4 per picture
+  flat, now                      24     115     65 (3.1%)
+Known limits: one light level per piece; doors, monsters, collision and
+tinted light not drawn yet; the cause of the rare 100 ms pictures is not
+known (they happen flat too). Not tried on a real Saturn.
+Correction: Jo Engine already uses the second SH-2 to sort and copy the
+VDP1 command list. The game logic and this renderer run on the first only.
+
+Dec 24, 2026 (late) - playable: Start map into E1M1
+New file:
+  sat_player.c   the local player. The pad drives id's own player code
+                 directly, no network. Running, stairs, jumping, dying,
+                 respawning, teleporters, level changes. The camera shows
+                 the point halfway between game steps on every other picture.
+Changes to id's files (all under SATURN_RENDER unless noted):
+  host.c      Sat_RunClient in place of the network messages
+  sv_main.c   no sign-on data for the local player; loading screen
+  pr_cmds.c   centerprint and sprint go straight to the screen
+  pr_edict.c  monsters are left out while they cannot be drawn
+              (sat_monsters = 1 puts them back)
+  model.c     .mdl files are not read, only given their size: not drawn yet
+  common.c    SATURN_PORT: "registered" is 0 when the pak lacks gfx/pop.lmp
+Renderer:
+  - doors, lifts, buttons and other moving parts, sorted into the world's
+    near to far order through the BSP tree
+  - images that do not fit in video memory: less detail for what is far,
+    instead of walls without a texture
+  - time left over in a picture goes to sharpening textures
+make_satmap.py: moving parts too, up to 128 textures.
+main.c: messages, loading screen, seeking on the disc without reopening the
+  file. E1M1 load in Kronos: about a minute before, 18 seconds now.
+Checked with a scripted player on the PC: Easy, Normal and Hard each set the
+  skill; the slipgate loads E1M1 with that skill; E1M1's exit loads E1M2.
+  Played in Kronos through Normal into E1M1: 26 to 30 pictures per second
+  in the Start map before the last fix, 29.5 to 30 after it.
+Not done: monsters, items, weapons and torches are not drawn; no sound;
+  liquids and sky do not move; E1M1 onward not played through by hand.

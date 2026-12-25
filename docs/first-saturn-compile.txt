@@ -1,0 +1,77 @@
+Kept for the record: notes from the first compile, before the engine ran on a
+Saturn. The paths and numbers are from that time. See README.md for today.
+
+Quake Engine - Sega Saturn port
+Saturn build notes
+
+What is here
+  include/   minimal C library headers. Jo Engine's Saturn compiler ships
+             no C library, so these declare the handful of functions the
+             engine calls. The Saturn system layer has to supply them.
+
+First Saturn compile, 2026-12-22
+  Compiler: sh-elf-gcc 16.2.0 from Jo Engine 2026.13, flags -m2 -O2.
+  All 66 engine source files compile for the SH-2. Nothing is linked or
+  run on a Saturn yet. This step measures size and lists what is missing.
+
+  Compile one file like this, from the engine folder:
+    sh-elf-gcc -m2 -O2 -std=gnu89 -fcommon -fno-strict-aliasing -w -c
+      -DSATURN_PORT -Isaturn/include -Isrc src/world.c -o world.o
+
+Size on the SH-2
+  Code and constants      281 KB
+  Fixed variables         881 KB
+  Total before the heap   1.14 MB
+
+  Most of the fixed variables belong to parts we are removing:
+    software renderer surface cache   256 KB
+    software renderer depth buffer    125 KB
+    PC screen buffer                   62 KB
+    sky buffers                        64 KB
+    client entity tables              138 KB
+  Software renderer code is another 77 KB.
+
+Floating point
+  The SH-2 has no floating point hardware. Every float operation becomes
+  a call into a slow software routine.
+    1,718 such calls across 51 of the 66 files
+      673 of them in the game-side core (physics, collision, scripts)
+  These are the sites the fixed-point conversion has to replace.
+
+Fixed-point progress, 2026-12-23
+  Collision against the level is converted. On the SH-2 the two converted
+  routines make no floating-point calls. What they still call:
+    one shift helper
+    one 64-bit divide per plane crossing (___divdi3). The Saturn has a
+    hardware divider that can take this over later.
+  The entry points around them still convert floats to fixed once per
+  trace. Those conversions go away when physics is converted.
+
+Fixed-point progress, 2026-12-24
+  Core physics calculates in fixed point, and crosses to and from the
+  float entity fields by reading the float's bits, with no float math.
+  Float calls on the SH-2 in the converted physics routines: 51
+  originally, 1 now. In the converted collision routines: 0.
+  Game-side core files in total: 673 at the first compile, 600 now.
+  What is left is in code not yet converted: the script interpreter and
+  its built-ins, player movement, monster stepping, doors and lifts.
+
+What the Saturn system layer must provide
+  Engine system calls (16)
+    Sys_Error Sys_Printf Sys_Quit Sys_FloatTime Sys_ConsoleInput
+    Sys_SendKeyEvents Sys_HighFPPrecision Sys_LowFPPrecision Sys_mkdir
+    Sys_FileOpenRead Sys_FileOpenWrite Sys_FileClose Sys_FileSeek
+    Sys_FileRead Sys_FileWrite Sys_FileTime
+
+  C library functions (about 40)
+    memory and text: memcpy memset malloc strcpy strncpy strcat strchr
+      strstr sprintf vsprintf printf puts atoi atof
+    math: sin cos tan atan atan2 sqrt pow floor ceil
+    other: rand setjmp longjmp abort
+    PC-style file access, used only by debug logging and demo recording:
+      fopen fclose fread fwrite fseek fflush fgetc getc feof fprintf
+      fscanf open close write unlink
+
+  Compiler helper routines
+    Integer divide and shift helpers, plus 29 software float routines.
+    These come from libgcc, which ships with the compiler.
