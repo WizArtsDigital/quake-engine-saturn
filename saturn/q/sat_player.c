@@ -26,6 +26,7 @@ extern int	sat_map_serial;
 #define	BTN_LOOKDOWN	128
 #define	BTN_ATTACK	256
 #define	BTN_JUMP	512
+#define	BTN_WEAPON	1024
 
 #define	P_SPEED		320.0f		/* running speed, units per second */
 
@@ -36,11 +37,16 @@ static int	p_serial = -1;		/* the map the player is in */
 static int	p_ready;
 static int	p_org[3], p_old[3];	/* eye position now and one step ago, 28.4 */
 static int	p_smoothz;		/* eye height, smoothed over stairs */
-static int	p_ground, p_jump;
+static int	p_ground, p_nextweapon;
+
+/* what the renderer shows in the player's hands (sat_model.h) */
+extern int	r_weapon_model, r_weapon_frame, r_weapon_bob;
 
 /* The pad, once per picture. Turning is per picture so it feels smooth. */
 void QSat_Input (int buttons)
 {
+	if (buttons & ~p_buttons & BTN_WEAPON)
+		p_nextweapon = 1;
 	p_buttons = buttons;
 	p_pressed |= buttons;
 	if (buttons & BTN_LEFT)  p_yaw += 4;
@@ -51,6 +57,27 @@ void QSat_Input (int buttons)
 	if (p_pitch < -70) p_pitch = -70;
 	if (p_yaw >= 360) p_yaw -= 360;
 	if (p_yaw < 0) p_yaw += 360;
+}
+
+/* Chance: the same row of numbers on every machine, so that a demo repeats. */
+unsigned int	sat_seed = 1;
+
+int Sat_Rand (void)
+{
+	sat_seed = sat_seed * 1103515245 + 12345;
+	return (sat_seed >> 16) & 0x7fff;
+}
+
+/* The demo player (sat_demo.c) reads and sets where he looks. */
+void QSat_Aim (int *yaw, int *pitch, int set)
+{
+	if (set)
+	{
+		p_yaw = *yaw;
+		p_pitch = *pitch;
+	}
+	*yaw = p_yaw;
+	*pitch = p_pitch;
 }
 
 /* Put the player into the map: what the PC does after a network sign-on. */
@@ -123,15 +150,13 @@ void Sat_RunClient (void)
 	ent->v.button0 = (p_pressed & BTN_ATTACK) != 0;
 	ent->v.button2 = (p_pressed & BTN_JUMP) != 0;
 	p_pressed = p_buttons;
+	if (p_nextweapon)
+	{
+		ent->v.impulse = 10;		/* id's "next weapon" */
+		p_nextweapon = 0;
+	}
 
 	SV_ClientThink ();
-}
-
-/* Nobody is on the other end of a network: drop what the game wanted to send. */
-void Sat_EndClient (void)
-{
-	SZ_Clear (&svs.clients[0].message);
-	SZ_Clear (&sv.reliable_datagram);
 }
 
 /* The player moved (first half of a step): remember the eye position. */
@@ -149,6 +174,10 @@ void Sat_PlayerMoved (void)
 			jump = 1;		/* teleported: do not glide there */
 	}
 	p_ground = ((int)ent->v.flags & FL_ONGROUND) != 0;
+	r_weapon_model = 0;
+	if (ent->v.weaponmodel && ent->v.health > 0)
+		r_weapon_model = SV_ModelIndex (pr_strings + ent->v.weaponmodel);
+	r_weapon_frame = (int)ent->v.weaponframe;
 	if (jump || !p_ready || ent->v.fixangle)
 	{
 		for (i = 0; i < 3; i++)

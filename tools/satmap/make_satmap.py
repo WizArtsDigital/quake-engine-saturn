@@ -52,7 +52,9 @@ def pow2(n):
 def main(pakfile, mapname, outfile):
     files = pak(pakfile); b = Bsp(files[mapname])
     pal = np.frombuffer(files['gfx/palette.lmp'], 'u1').reshape(256, 3).astype(int)
-    cmap = np.frombuffer(files['gfx/colormap.lmp'], 'u1')[:16384].reshape(64, 256)
+    cmap = np.frombuffer(files['gfx/colormap.lmp'], 'u1')[:16384].reshape(64, 256).copy()
+    # the Saturn shows color 254 as a shadow: white moves to 255, and 255 becomes its nearest neighbor
+    cmap[cmap == 255] = 122; cmap[cmap == 254] = 255
     black = 1 + int(pal[1:224].sum(1).argmin())
     nw = len(b.faces)                                    # the world, then doors, lifts and other moving parts
     # triggers are invisible: their faces get no pieces

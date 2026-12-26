@@ -64,6 +64,7 @@ static signed char	t_pageclass[T_PAGES];
 static unsigned short	t_hand[T_CLASSES];
 static int		t_nextpage;
 static int		t_firstpage;		/* pages before this one hold color tables */
+static int		t_lastpage;		/* from this one on: the images of monsters and items */
 static int		t_fill;			/* first picture of a map: cut everything at once */
 
 int	r_tex_budget = 3072;			/* pixels cut per picture to sharpen images, at most */
@@ -88,11 +89,16 @@ static void T_Swap2 (void *p, int n)
 }
 
 /* Load the prepared textures of the map. Without the file the map is drawn flat. */
+static int	t_modelbytes;
+
+static byte *M_LowAlloc (int bytes);
+static int M_LowFree (void);
+
 static void T_NewMap (char *mapname)
 {
 	char		name[16];
-	int		i, n, h, size, *head;
-	byte		*f;
+	int		i, n, h, size, *head, hbuf[16];
+	byte		*f, *pix;
 
 	t_ready = 0;
 	COM_FileBase (mapname, name);
@@ -101,12 +107,31 @@ static void T_NewMap (char *mapname)
 	size = Sys_FileOpenRead (name, &h);
 	if (size < 0)
 		return;
-	f = Hunk_AllocName (size, "sattex");
-	Sys_FileRead (h, f, size);
-	Sys_FileClose (h);
-	head = (int *)f;
+	/* the texture pixels, or all of it, go to the low RAM the models left free */
+	Sys_FileRead (h, hbuf, 64);
+	head = hbuf;
 	for (i = 1; i < 16; i++)
 		head[i] = BigLong (head[i]);
+	Sys_FileSeek (h, 0);
+	pix = NULL;
+	if (M_LowFree () >= size)
+	{
+		f = M_LowAlloc (size);
+		Sys_FileRead (h, f, size);
+	}
+	else if (M_LowFree () >= size - head[11])
+	{
+		f = Hunk_AllocName (head[11], "sattex");
+		Sys_FileRead (h, f, head[11]);
+		pix = M_LowAlloc (size - head[11]);
+		Sys_FileRead (h, pix, size - head[11]);
+	}
+	else
+	{
+		f = Hunk_AllocName (size, "sattex");
+		Sys_FileRead (h, f, size);
+	}
+	Sys_FileClose (h);
 	if (memcmp (f, "QST1", 4) || head[1] != r_world->numsurfaces)
 		return;
 	t_numimages = head[3];
@@ -114,7 +139,7 @@ static void T_NewMap (char *mapname)
 	t_quads = (tquad_t *)(f + head[7]);
 	t_images = (timage_t *)(f + head[8]);
 	t_texs = (ttex_t *)(f + head[9]);
-	t_pix = f + head[11];
+	t_pix = pix ? pix : f + head[11];
 #if !defined(__sh__)
 	for (i = 0; i < head[1]; i++) t_faces[i] = BigLong (t_faces[i]);
 	for (i = 0; i < head[2]; i++) T_Swap2 (&t_quads[i], 10);
@@ -135,6 +160,7 @@ static void T_NewMap (char *mapname)
 	t_firstpage = (T_LUTBASE + (head[4] << 9) - T_BASE + (1 << T_PAGEBITS) - 1) >> T_PAGEBITS;
 	if (t_firstpage < 0)
 		t_firstpage = 0;
+	t_lastpage = (0x7E000 - t_modelbytes - T_BASE) >> T_PAGEBITS;
 	t_nextpage = t_firstpage;
 	t_bias = t_nospace = t_failrun = t_calm = 0;
 	t_fill = 1;
@@ -164,14 +190,14 @@ static void T_Balance (void)
 			int	k, idle = 0;
 
 			t_calm = 0;
-			for (i = t_firstpage; i < T_PAGES; i++)
+			for (i = t_firstpage; i < t_lastpage; i++)
 			{
 				for (k = 0; k < 64; k++)
 					if ((unsigned short)(r_framestamp - t_slotused[(i << 6) + k]) < 8 && t_slotimage[(i << 6) + k] != T_NONE)
 						break;
 				idle += k == 64;
 			}
-			if (idle * 2 > T_PAGES - t_firstpage)
+			if (idle * 2 > t_lastpage - t_firstpage)
 				t_bias--;		/* sharper from here on, no need to drop anything */
 		}
 	}
@@ -209,7 +235,7 @@ static int T_Alloc (int cls)
 		old = pass ? T_SAFE : 40;
 		p = t_hand[cls] >> 6;
 		k = t_hand[cls] & 63;
-		for (i = 0; i <= T_PAGES; i++)
+		for (i = 0; i <= t_lastpage; i++)
 		{
 			if (t_pageclass[p] == cls)
 				for (; k < per; k++)
@@ -224,10 +250,10 @@ static int T_Alloc (int cls)
 					}
 				}
 			k = 0;
-			if (++p == T_PAGES)
+			if (++p == t_lastpage)
 				p = 0;
 		}
-		if (!pass && t_nextpage < T_PAGES)
+		if (!pass && t_nextpage < t_lastpage)
 		{
 			p = t_nextpage++;
 			t_pageclass[p] = cls;
@@ -238,10 +264,10 @@ static int T_Alloc (int cls)
 		}
 	}
 	/* take a whole page from another size */
-	for (i = 0; i < T_PAGES; i++)
+	for (i = 0; i < t_lastpage; i++)
 	{
 		p = (t_hand[cls] >> 6) + i;
-		if (p >= T_PAGES) p -= T_PAGES;
+		if (p >= t_lastpage) p -= t_lastpage;
 		if (p < t_firstpage || t_pageclass[p] == cls)
 			continue;
 		per = 64 >> t_pageclass[p];
@@ -485,6 +511,160 @@ static void T_Flat (short *xy, tquad_t *q)
 	sat_flat (xy, c ? c : r_black, r_numquads++);
 }
 
+/*
+What is hidden: the picture as 32 x 30 cells of 22 x 16 points, one bit each,
+one word per row. Everything comes nearest first, so a cell that one solid
+piece covers completely is finished: whatever comes later and lies only in
+finished cells can not be seen, and is not drawn.
+*/
+#define	C_ROWS		30
+#define	C_COL(x)	(((x) * 2979) >> 16)		/* x / 22, for 0 .. 703 */
+static unsigned int	c_done[C_ROWS];
+static unsigned int	c_from[34], c_upto[33];		/* columns n .. 31, columns 0 .. n - 1 (this CPU shifts one step at a time) */
+static int		r_numlast;		/* pieces in the picture before */
+static int		c_on;			/* only when the VDP1 has a lot to draw: looking takes 2 ms */
+int			r_stat_hidden;
+
+static void C_Clear (void)
+{
+	int	i;
+
+	if (!c_from[0])
+		for (i = 0; i <= 32; i++)
+		{
+			c_from[i] = i < 32 ? 0xffffffffu << i : 0;
+			c_upto[i] = ~c_from[i];
+		}
+	for (i = 0; i < C_ROWS; i++)
+		c_done[i] = 0;
+	c_on = r_numlast > 600;
+	r_stat_hidden = 0;
+}
+
+/* Is everything between these screen edges finished? */
+static int C_BoxHidden (int x0, int y0, int x1, int y1)
+{
+	unsigned int	mask, *row, *end;
+
+	if (!c_on)
+		return 0;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > R_WIDTH - 1) x1 = R_WIDTH - 1;
+	if (y1 > R_HEIGHT - 1) y1 = R_HEIGHT - 1;
+	if (x0 > x1 || y0 > y1)
+		return 1;				/* not on the screen */
+	mask = c_from[C_COL (x0)] & c_upto[C_COL (x1) + 1];
+	row = c_done + (y0 >> 4);
+	end = c_done + (y1 >> 4);
+	do
+	{
+		if (mask & ~*row)
+			return 0;
+	} while (++row <= end);
+	r_stat_hidden++;
+	return 1;
+}
+
+/*
+The same for a piece. If it can be seen, and is big (a small one hides next to
+nothing) and solid: note what it covers.
+*/
+static int C_Hidden (short *xy, int solid)
+{
+	static int	lo[C_ROWS + 1], hi[C_ROWS + 1];
+	int		x0, y0, x1, y1, i, k, r0, r1, ax, ay, bx, by, step, x, a, b;
+
+	if (!c_on)
+		return 0;
+	x0 = x1 = xy[0]; y0 = y1 = xy[1];
+	for (i = 2; i < 8; i += 2)
+	{
+		x = xy[i];
+		if (x < x0) x0 = x; else if (x > x1) x1 = x;
+		x = xy[i + 1];
+		if (x < y0) y0 = x; else if (x > y1) y1 = x;
+	}
+	if (C_BoxHidden (x0, y0, x1, y1))
+		return 1;
+	if (!solid || x1 - x0 < 120 || y1 - y0 < 80)
+		return 0;
+	r0 = y0 <= 0 ? 0 : (y0 + 15) >> 4;
+	r1 = y1 >= R_HEIGHT ? C_ROWS : y1 >> 4;		/* full rows are r0 .. r1 - 1 */
+	if (r0 >= r1)
+		return 0;
+	for (i = r0; i <= r1; i++)
+	{
+		lo[i] = 32767;
+		hi[i] = -32767;
+	}
+	/* where the four edges cross the lines between the rows */
+	for (i = 0; i < 4; i++)
+	{
+		ax = xy[i * 2]; ay = xy[i * 2 + 1];
+		k = ((i + 1) & 3) * 2;
+		bx = xy[k]; by = xy[k + 1];
+		if (ay > by) { x = ax; ax = bx; bx = x; x = ay; ay = by; by = x; }
+		if (ay == by)
+			continue;
+		k = ay <= 0 ? 0 : (ay + 15) >> 4;
+		if (k < r0) k = r0;
+		if ((k << 4) > by || k > r1)
+			continue;
+		if (ax == bx)
+		{
+			x = ax << 16;
+			step = 0;
+		}
+		else
+		{
+			step = ((bx - ax) << 16) / (by - ay);
+			x = (ax << 16) + ((k << 4) - ay) * step;
+			step <<= 4;
+		}
+		for (; k <= r1 && (k << 4) <= by; k++, x += step)
+		{
+			a = x >> 16;
+			if (a < lo[k]) lo[k] = a;
+			if (a > hi[k]) hi[k] = a;
+		}
+	}
+	for (i = r0; i < r1; i++)
+	{
+		a = (lo[i] > lo[i + 1] ? lo[i] : lo[i + 1]) + 2;	/* a little to be safe */
+		b = (hi[i] < hi[i + 1] ? hi[i] : hi[i + 1]) - 1;
+		a = a <= 2 ? 0 : a > R_WIDTH - 1 ? 32 : C_COL (a + 21);
+		b = b >= R_WIDTH - 2 ? 31 : b < 0 ? -1 : C_COL (b) - 1;
+		if (a <= b)
+			c_done[i] |= c_from[a] & c_upto[b + 1];
+	}
+	return 0;
+}
+
+/* May the pieces i .. i + rows - 1 of column j be drawn as one? */
+static int T_Joined (rvert_t g[5][5], int sx[5][5], int sy[5][5], byte code[5][5], int i, int j, int rows)
+{
+	int	c, a, b, x, y;
+
+	for (c = j; c <= j + 1; c++)
+	{
+		if ((code[i][c] | code[i + rows][c]) & 1)
+			return 0;
+		a = g[i][c].z;
+		b = g[i + rows][c].z;
+		if (a > b) { x = a; a = b; b = x; }
+		if (b - a > a >> 3)
+			return 0;
+		x = sx[i][c]; y = sy[i][c];
+		if (x < -R_LIMIT || x > R_LIMIT || y < -R_LIMIT || y > R_LIMIT)
+			return 0;
+		x = sx[i + rows][c]; y = sy[i + rows][c];
+		if (x < -R_LIMIT || x > R_LIMIT || y < -R_LIMIT || y > R_LIMIT)
+			return 0;
+	}
+	return 1;
+}
+
 /* Draw a piece near the camera as 4 x 4 smaller ones. */
 static void T_DrawSplit (tquad_t *q, int zmin)
 {
@@ -493,7 +673,7 @@ static void T_DrawSplit (tquad_t *q, int zmin)
 	static byte	code[5][5];
 	static const byte ci[4] = {0, 0, 1, 1}, cj[4] = {0, 1, 1, 0};
 	rvert_t		*a, *b, *c, *d, *v, *n;
-	int		i, j, k, m, addr, table, z, x, y, o, all, any, t, sw, sh;
+	int		i, j, k, m, addr, table, z, x, y, o, all, any, t, sw, sh, rows, solid;
 	short		xy[8] __attribute__((aligned(4)));
 	rvert_t		cv;
 
@@ -533,23 +713,33 @@ static void T_DrawSplit (tquad_t *q, int zmin)
 		}
 	}
 
-	for (i = 0; i < 4; i++)
-		for (j = 0; j < 4; j++)
+	/*
+	A column of the image lies in one piece in memory, so pieces above each other
+	can be drawn as one. That looks the same as long as they are about equally far
+	away from top to bottom: true for every wall. Floors need all of them.
+	*/
+	for (j = 0; j < 4; j++)
+		for (i = 0; i < 4; i += rows)
 		{
+			for (rows = i == 0 ? 4 : i == 2 ? 2 : 1; rows > 1; rows >>= 1)
+				if (T_Joined (g, sx, sy, code, i, j, rows))
+					break;
 			all = 31; any = 0;
 			for (k = 0; k < 4; k++)
 			{
-				o = code[i + ci[k]][j + cj[k]];
+				o = code[i + ci[k] * rows][j + cj[k]];
 				all &= o; any |= o;
 			}
 			if (all || r_numquads >= R_MAXQUADS)
 				continue;
+			solid = 1;
 			for (k = 0; k < 4; k++)
 			{
-				int	ii = i + ci[k], jj = j + cj[k];
+				int	ii = i + ci[k] * rows, jj = j + cj[k];
 
 				if (code[ii][jj] & 1)
 				{
+					solid = 0;
 					/* behind the camera: slide along an edge to a corner that is not */
 					v = &g[ii][jj];
 					m = (k + 1) & 3; o = (k + 3) & 3;
@@ -573,6 +763,7 @@ static void T_DrawSplit (tquad_t *q, int zmin)
 				{
 					/* too far off the screen for the VDP1: pull it in along the line to the middle */
 					int dx = x - R_CX, dy = y - R_CY, ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+					solid = 0;
 					if (ay > ax) ax = ay;
 					while (ax > 0x3fff) { ax >>= 1; dx >>= 1; dy >>= 1; }
 					x = R_CX + dx * 640 / ax;
@@ -581,10 +772,12 @@ static void T_DrawSplit (tquad_t *q, int zmin)
 				xy[k * 2] = x;
 				xy[k * 2 + 1] = y;
 			}
+			if (C_Hidden (xy, solid))
+				continue;
 			if (addr < 0)
 				T_Flat (xy, q);
 			else
-				sat_textured (xy, addr + ((j * sw * t_h + i * sh * sw) >> 4), sw, sh, table, r_numquads++);
+				sat_textured (xy, addr + ((j * sw * t_h + i * sh * sw) >> 4), sw, sh * rows, table, r_numquads++);
 		}
 }
 
@@ -617,6 +810,8 @@ static void T_DrawFace (msurface_t *s)
 			T_DrawSplit (q, zmin);
 			continue;
 		}
+		if (C_Hidden (xy, 1))
+			continue;
 		z = zmin >> 4;
 		level = z < t_reach[t_bias][0] ? 0 : z < t_reach[t_bias][1] ? 1 : z < t_reach[t_bias][2] ? 2 : 3;
 		addr = T_Get (q->image, level, 0);

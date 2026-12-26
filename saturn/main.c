@@ -6,18 +6,17 @@ from the hardware: text on the screen and files from the disc.
 
 What you should see when it works:
   - the Start map loading from PAK0.PAK (text)
-  - then the level in 3D, first person, 704 x 480 with a letterboxed
-    704 x 360 picture
+  - then the level in 3D, first person, on the whole 704 x 480 screen
   - walk through one of the three halls to pick a skill, then into the
     portal of the first episode: E1M1 loads
-  - status text in the black bars
 
 30 pictures a second; the game logic runs at 15.
 
-Pad: D-pad turn and walk, L / R sidestep, B or C jump, A fire,
-X / Z look up / down, Start textures on / off.
+Pad: D-pad turn and walk, L / R sidestep, B or C jump, A fire, Y next weapon,
+X / Z look up / down, Start pause. While paused, X shows or hides the numbers
+at the top of the screen, Y skips to the next level, A starts the speed test.
 
-Speed test: hold L and R together for 2 seconds. The camera then turns once
+Speed test (also: hold L and R together for 2 seconds). The camera then turns once
 around at every monster's place in the level, first with textures, then flat,
 and shows the results. Any button stops it.
 
@@ -52,10 +51,26 @@ extern int                  r_textured;
 extern int                  r_stat_cut;
 extern int                  r_stat_missing;
 extern int                  r_stat_coarse;
+extern int                  r_stat_ents;
+extern int                  r_hud_tint;
+int                         QSat_LowUsed(void);
+void                        QSat_NextMap(void);
+
+/* 1: poses the game for screenshots by itself (q/sat_photo.c). 0: the normal game */
+#define PHOTO               (0)
+int                         QSat_Photo(int hold);
+/* 1: the game plays E1M1 by itself (q/sat_demo.c). 0: the normal game */
+#define DEMO                (0)
+#define DEMO_SEED           (34)    /* which row of chances; some are deadly */
+int                         QSat_Demo(int half);
+void                        QSat_DemoStart(int seed);
+extern int                  q_intermission;
+extern int                  photo_shot;
 extern int                  r_tex_budget;
 extern unsigned int         r_stat_cutticks;
 
 unsigned char               *sat_vram = (unsigned char *)JO_VDP1_VRAM;
+unsigned char               *sat_lowram = (unsigned char *)0x00200000;     /* 1 MB, free: Jo leaves it to the game */
 
 static jo_palette           screen_palette;
 static bool                 con_visible = true;
@@ -138,11 +153,11 @@ void                        sat_print(char *text)
    Messages from the game, on top of the picture
    --------------------------------------------------------------------- */
 #define MSG_COLS            (40)
-#define MSG_ROWS            (6)
-#define MSG_TOP             (12)
-#define MSG_NOTE            (27)    /* "You got the shells" goes in the lower black bar */
+#define MSG_ROWS            (20)
+#define MSG_NOTE            (2)     /* "You got the shells" */
 
 static char                 msg_line[MSG_ROWS][MSG_COLS + 1];
+static int                  msg_top, msg_rows;      /* where the message on the screen is */
 static char                 msg_note[MSG_COLS + 1];
 static int                  msg_time, note_time;    /* pictures left on the screen */
 static bool                 msg_new, note_new;
@@ -150,11 +165,21 @@ static bool                 loading_up;             /* the loading screen is sho
 static unsigned int         load_start;
 static int                  load_time;              /* seconds the last map took */
 
+static void                 clear_message(void)
+{
+    int                     r;
+
+    for (r = 0; r < msg_rows; ++r)
+        jo_print(2, msg_top + r, "                                        ");
+    msg_rows = 0;
+}
+
+/* center 0: a note at the top left, 1: in the middle for a while, 2: in the middle to stay */
 void                        sat_message(char *text, int center)
 {
     static char             part[MSG_COLS + 1];
     static int              part_len;
-    int                     r, c, i, n;
+    int                     c, i, n, rows;
 
     if (!center)
     {
@@ -174,19 +199,24 @@ void                        sat_message(char *text, int center)
         }
         return;
     }
-    for (r = 0; r < MSG_ROWS; ++r)
+    if (msg_time < 0 && center == 1)
+        return;                     /* do not wipe the end of level screen */
+    clear_message();
+    for (rows = 0; rows < MSG_ROWS && *text; ++rows)
     {
         for (c = 0; c < MSG_COLS; ++c)
-            msg_line[r][c] = ' ';
+            msg_line[rows][c] = ' ';
         for (n = 0; text[n] && text[n] != '\n' && n < MSG_COLS; ++n)
             ;
         for (i = 0; i < n; ++i)
-            msg_line[r][(MSG_COLS - n) / 2 + i] = (char)(text[i] & 0x7f);
+            msg_line[rows][(MSG_COLS - n) / 2 + i] = (char)((text[i] & 0x7f) < 32 ? ' ' : text[i] & 0x7f);
         text += n;
         if (*text == '\n')
             ++text;
     }
-    msg_time = 75;
+    msg_rows = rows;
+    msg_top = 13 - rows / 2;
+    msg_time = center == 2 ? -1 : 75;
     msg_new = true;
 }
 
@@ -195,14 +225,13 @@ static void                 show_messages(void)
     int                     r;
 
     if (msg_new)
-        for (r = 0; r < MSG_ROWS; ++r)
-            jo_print(2, MSG_TOP + r, msg_line[r]);
+        for (r = 0; r < msg_rows; ++r)
+            jo_print(2, msg_top + r, msg_line[r]);
     if (note_new)
         jo_print(2, MSG_NOTE, msg_note);
     msg_new = note_new = false;
-    if (msg_time && --msg_time == 0)
-        for (r = 0; r < MSG_ROWS; ++r)
-            jo_print(2, MSG_TOP + r, "                                        ");
+    if (msg_time > 0 && --msg_time == 0)
+        clear_message();
     if (note_time && --note_time == 0)
         jo_print(2, MSG_NOTE, "                                        ");
 }
@@ -215,7 +244,7 @@ void                        sat_loading(char *map)
     if (con_visible)
         return;                     /* the first map: the text console shows what is going on */
     jo_clear_screen();
-    msg_time = note_time = 0;
+    msg_time = note_time = msg_rows = 0;
     msg_new = note_new = false;
     loading_up = true;
     load_start = jo_core_get_vblank_count();
@@ -308,6 +337,24 @@ int                         sat_cd_read(char *name, int offset, void *dest, int 
             return (-1);
     }
     cd_pos = offset;
+    if (((unsigned int)dest & 0x0FF00000) == 0x00200000)
+    {
+        /* low RAM: the Saturn's DMA cannot reach it, so go through a buffer */
+        static unsigned int bounce[4096];
+        int                 n, total = 0;
+
+        while (total < count)
+        {
+            n = count - total > (int)sizeof(bounce) ? (int)sizeof(bounce) : count - total;
+            got = jo_fs_read_next_bytes(&cd_file, (char *)bounce, (unsigned int)n);
+            if (got <= 0)
+                break;
+            jo_memcpy((char *)dest + total, bounce, (unsigned int)got);
+            total += got;
+            cd_pos += got;
+        }
+        return (total);
+    }
     got = jo_fs_read_next_bytes(&cd_file, (char *)dest, (unsigned int)count);
     if (got > 0)
         cd_pos += got;
@@ -332,6 +379,49 @@ void                        sat_quad(int *xy, int color, int order)
                                   jo_int2fixed(1000 + order), false);
 }
 
+/* DIAG 1: does the VDP1 finish its picture in time? Counted at every VBLANK, printed at the top. */
+#define DIAG                (0)
+static int                  dg_cost, dg_cost1, dg_cost2, dg_q1, dg_q2;
+static volatile int         dg_fields, dg_late, dg_latemin = 9999, dg_okmax, dg_latecmd, dg_lateq, dg_latecost, dg_qmin = 9999, dg_qmax;
+
+static void                 dg_add(short *xy, int w)
+{
+    int                     rw, rh, a, i, q[8];
+
+    for (i = 0; i < 8; ++i)
+    {
+        a = (i & 1) ? 479 : 703;
+        q[i] = xy[i] < 0 ? 0 : xy[i] > a ? a : xy[i];
+    }
+    rw = (JO_ABS(q[2] - q[0]) + JO_ABS(q[4] - q[6])) >> 2;
+    if (rw < (w >> 2)) rw = w >> 2;
+    a = JO_ABS(q[1] - q[7]); rh = JO_ABS(q[5] - q[3]);
+    if (a > rh) rh = a;
+    dg_cost += 86 + (rw ? rw : 1) * (rh ? rh : 1);
+}
+
+static void                 dg_vblank(void)
+{
+    int                     k = dg_cost2 / 1000, copr;
+
+    if (dg_q2 < 50)
+        return;
+    ++dg_fields;
+    if (JO_VDP1_EDSR & 2)
+    {
+        if (k > dg_okmax) dg_okmax = k;
+        if (dg_q2 > dg_qmax) dg_qmax = dg_q2;
+        return;
+    }
+    copr = JO_VDP1_COPR;
+    ++dg_late;
+    dg_latecmd = ((copr << 3) & 0x7fff) >> 5;
+    dg_lateq = dg_q2;
+    dg_latecost = k;
+    if (k < dg_latemin) dg_latemin = k;
+    if (dg_q2 < dg_qmin) dg_qmin = dg_q2;
+}
+
 /* Jo's list of VDP1 commands (vdp1_command_pipeline.c; it is in none of its headers) */
 jo_vdp1_command             *__jo_vdp1_add_command(const jo_fixed z);
 
@@ -343,8 +433,31 @@ void                        sat_textured(short *xy, int image, int w, int h, int
     c = __jo_vdp1_add_command(jo_int2fixed(1000 + order));
     if (c == JO_NULL)
         return;
+    if (DIAG)
+        dg_add(xy, w);
     c->ctrl = JO_VDP1_CMD_DISTORTED_SPRITE;
     c->pmod = JO_VDP1_COLOR_MODE_16_LOOKUP | JO_VDP1_END_CODE_DISABLE | JO_VDP1_TRANSPARENT_PIXEL_DISABLE | JO_VDP1_WINDOW_IN;
+    c->colr = (unsigned short)table;
+    c->srca = (unsigned short)image;
+    c->size = (unsigned short)((w << 5) | h);
+    ((unsigned int *)&c->xa)[0] = ((unsigned int *)xy)[0];
+    ((unsigned int *)&c->xa)[1] = ((unsigned int *)xy)[1];
+    ((unsigned int *)&c->xa)[2] = ((unsigned int *)xy)[2];
+    ((unsigned int *)&c->xa)[3] = ((unsigned int *)xy)[3];
+}
+
+/* The same, but color 0 of the image is see-through (explosions, bubbles) */
+void                        sat_seethrough(short *xy, int image, int w, int h, int table, int order)
+{
+    jo_vdp1_command         *c;
+
+    c = __jo_vdp1_add_command(jo_int2fixed(1000 + order));
+    if (c == JO_NULL)
+        return;
+    if (DIAG)
+        dg_add(xy, w);
+    c->ctrl = JO_VDP1_CMD_DISTORTED_SPRITE;
+    c->pmod = JO_VDP1_COLOR_MODE_16_LOOKUP | JO_VDP1_END_CODE_DISABLE | JO_VDP1_WINDOW_IN;
     c->colr = (unsigned short)table;
     c->srca = (unsigned short)image;
     c->size = (unsigned short)((w << 5) | h);
@@ -362,8 +475,12 @@ void                        sat_flat(short *xy, int color, int order)
     c = __jo_vdp1_add_command(jo_int2fixed(1000 + order));
     if (c == JO_NULL)
         return;
+    if (DIAG)
+        dg_add(xy, 0);
     c->ctrl = JO_VDP1_CMD_POLYGON;
     c->pmod = JO_VDP1_END_CODE_DISABLE | JO_VDP1_TRANSPARENT_PIXEL_DISABLE | JO_VDP1_WINDOW_IN;
+    if (color == 254)
+        color = 255;            /* white: 254 means shadow to the VDP2 */
     c->colr = (unsigned short)(screen_palette.id * 256 + color);
     ((unsigned int *)&c->xa)[0] = ((unsigned int *)xy)[0];
     ((unsigned int *)&c->xa)[1] = ((unsigned int *)xy)[1];
@@ -376,6 +493,96 @@ unsigned int                sat_ticks(void)
     return (jo_get_ticks());
 }
 
+/* ---------------------------------------------------------------------
+   Sound: the chip plays 32 sounds by itself, told directly by this CPU.
+   The sound CPU stays off. (Jo Engine's audio module is not used.)
+   --------------------------------------------------------------------- */
+#define SOUND_RAM           ((volatile unsigned short *)0x25A00000)
+
+int                         sat_snd_ready;
+
+static void                 sound_start(void)
+{
+    int                     i, r;
+
+    __jo_smpc_command(DisableSoundCPU);
+    JO_SCSP_COMMON(0) = 0x020F;                     /* 512 KB of memory, full volume */
+    for (i = 0; i < 32; ++i)
+        for (r = 2; r < 0x18; r += 2)
+            JO_SCSP_SLOT(i, r) = 0;
+    for (i = 0; i < 32; ++i)
+        JO_SCSP_SLOT(i, JO_SCSP_SLOT_CONTROL) = i == 31 ? JO_SCSP_KEY_ON_EXECUTE : 0;
+    sat_snd_ready = 1;
+}
+
+void                        sat_snd_put(int at, void *data, int bytes)
+{
+    volatile unsigned short *out = SOUND_RAM + at / 2;
+    unsigned short          *in = (unsigned short *)data;
+
+    for (bytes = (bytes + 1) / 2; bytes > 0; --bytes)
+        *out++ = *in++;
+}
+
+/* 0-255 to the chip's attenuation: 16 steps are half as loud */
+static int                  sound_attenuation(int volume)
+{
+    int                     a = 0;
+
+    if (volume <= 0)
+        return (255);
+    while (volume < 128)
+    {
+        volume <<= 1;
+        a += 16;
+    }
+    a += (255 - volume) / 8;
+    return (a > 255 ? 255 : a);
+}
+
+void                        sat_snd_level(int slot, int volume, int pan)
+{
+    int                     p;
+
+    if (!sat_snd_ready)
+        return;
+    p = pan < 0 ? (0x10 | -pan) : pan;
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_TOTAL_LEVEL) = (unsigned short)sound_attenuation(volume);
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_MIXER) = (unsigned short)(JO_SCSP_DIRECT_LEVEL(6) | JO_SCSP_DIRECT_PAN(p));
+}
+
+void                        sat_snd_stop(int slot)
+{
+    if (!sat_snd_ready)
+        return;
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_CONTROL) = JO_SCSP_KEY_ON_EXECUTE;
+}
+
+void                        sat_snd_play(int slot, int at, int samples, int loop, int half, int volume, int pan)
+{
+    if (!sat_snd_ready || samples < 2)
+        return;
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_CONTROL) = JO_SCSP_KEY_ON_EXECUTE;     /* off first */
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_START_ADDRESS) = JO_SCSP_START_ADDRESS_LOW(at);
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_LOOP_START) = (unsigned short)(loop > 0 ? loop : 0);
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_LOOP_END) = (unsigned short)(samples - 1);
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_ENVELOPE_ATTACK) = JO_SCSP_ENVELOPE_ATTACK(31, 0, 0);
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_ENVELOPE_RELEASE) = JO_SCSP_ENVELOPE_RELEASE(31);
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_MODULATION) = 0;
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_PITCH) = JO_SCSP_PITCH(half ? -3 : -2, 0);   /* 44.1 kHz / 4 or / 8 */
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_LFO) = 0;
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_DSP_INPUT) = 0;
+    sat_snd_level(slot, volume, pan);
+    JO_SCSP_SLOT(slot, JO_SCSP_SLOT_CONTROL) = (unsigned short)(JO_SCSP_KEY_ON_EXECUTE | JO_SCSP_KEY_ON |
+        (loop >= 0 ? JO_SCSP_LOOP_NORMAL : 0) | JO_SCSP_PCM_8BITS | JO_SCSP_START_ADDRESS_HIGH(at));
+}
+
+void                        sat_cdtrack(int track, int loop)
+{
+    (void)track;                /* music: later */
+    (void)loop;
+}
+
 static void                 load_screen_palette(void)
 {
     static unsigned char    rgb[768];
@@ -386,6 +593,22 @@ static void                 load_screen_palette(void)
     for (i = 1; i < 256; ++i)
         jo_palette_set_color_24_bits(&screen_palette, i, rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
     jo_core_set_screen_palette(screen_palette.id);
+}
+
+/* The whole picture turns red when the player is hurt, gold when he picks something up */
+static void                 tint_screen(int tint)
+{
+    static int              shown;
+
+    if (tint == shown)
+        return;
+    shown = tint;
+    if (!tint)
+        jo_disable_screen_color_filter(JO_SPRITE_SCREEN);
+    else if (tint > 0)
+        jo_set_screen_color_filter_a(JO_SPRITE_SCREEN, (short)(tint * 3), (short)-tint, (short)-tint);
+    else
+        jo_set_screen_color_filter_a(JO_SPRITE_SCREEN, (short)(-tint * 2), (short)(-tint * 2), 0);
 }
 
 static int                  read_buttons(void)
@@ -406,6 +629,7 @@ static int                  read_buttons(void)
     if (jo_is_pad1_key_pressed(JO_KEY_A))     b |= 256;
     if (jo_is_pad1_key_pressed(JO_KEY_C))     b |= 512;
     if (jo_is_pad1_key_pressed(JO_KEY_B))     b |= 512;
+    if (jo_is_pad1_key_pressed(JO_KEY_Y))     b |= 1024;
     return (b);
 }
 
@@ -522,7 +746,11 @@ void                        jo_main(void)
     unsigned int            vb, vb_mark = 0, vb_frame = 0;
     int                     fps10;
     bool                    start, start_was = false;
-    unsigned int            t_cut = 0, n_cut = 0, n_missing = 0;
+    bool                    paused = false, x_was = false, let_go = false, show_numbers = true;
+    unsigned int            pictures = 0;
+    int                     photo_buttons = 0;
+    bool                    demo_on = false;
+    unsigned int            demo_from = 0, demo_time = 0;
     int                     active;
     int                     edicts;
     int                     monsters;
@@ -545,6 +773,9 @@ void                        jo_main(void)
     }
 
     jo_fs_set_read_sector_count(16);
+    sound_start();
+    if (DIAG)
+        jo_core_add_vblank_callback(dg_vblank);
     QSat_Init(CART_ADDRESS, CART_BYTES);
     load_screen_palette();
 
@@ -553,14 +784,27 @@ void                        jo_main(void)
     for (;;)
     {
         t0 = jo_get_ticks();
+        if (PHOTO)
+        {
+            photo_buttons = QSat_Photo(600);
+            paused = photo_shot != 0;
+        }
+        if (DEMO && active && !demo_on && !(frames & 1))
+        {
+            demo_on = true;
+            QSat_DemoStart(DEMO_SEED);
+        }
         /* the game (monsters, physics, scripts) thinks 15 times a second; the picture is drawn 30 times */
-        if (!(frames & 1))
+        if (paused)
+            --frames;               /* nothing moves; the same half comes next */
+        else if (!(frames & 1))
             QSat_Frame();
         else
             QSat_FrameRest();       /* the second half of that step */
+        ++pictures;
         t1 = jo_get_ticks();
         ++frames;
-        if (con_visible || (frames & 31) == 0)
+        if (con_visible || (pictures & 31) == 0)
             QSat_Stats(&active, &edicts, &monsters, &heapused, &gametime10);
         if (active && con_visible)
         {
@@ -569,19 +813,50 @@ void                        jo_main(void)
             jo_clear_screen();
             /* from here the VDP1 gets whole frames to draw, and shows only finished pictures */
             jo_core_set_framerate(2);
-            /* the VDP1 cuts the textured pieces off at the edges of the letterboxed picture */
-            __jo_vdp1_set_window(0, 60, 703, 419, 32767, 352, 240);
+            /* the VDP1 cuts pieces off at the edges of the picture */
+            __jo_vdp1_set_window(0, 0, 703, 479, 32767, 352, 240);
             vb_mark = jo_core_get_vblank_count();
         }
         t2 = t3 = t1;
         if (active)
         {
-            /* Start: textures on and off, to compare the speed */
             start = jo_is_pad1_available() && jo_is_pad1_key_pressed(JO_KEY_START);
             if (start && !start_was)
-                r_textured = !r_textured;
+            {
+                paused = !paused;
+                jo_print(19, 13, paused ? "PAUSED" : "      ");
+            }
             start_was = start;
             buttons = read_buttons();
+            if (paused)
+            {
+                if ((buttons & 64) && !x_was)
+                {
+                    show_numbers = !show_numbers;
+                    jo_print(0, 0, "                                            ");
+                    jo_print(0, 1, "                                            ");
+                }
+                x_was = (buttons & 64) != 0;
+                if (buttons & (1024 | 256))
+                {
+                    paused = false;
+                    jo_print(19, 13, "      ");
+                    if (buttons & 1024)
+                        QSat_NextMap();
+                    else
+                        tour_wait = true;
+                    let_go = true;
+                }
+                buttons = 0;
+            }
+            if (let_go)
+            {
+                /* what was pressed in the pause menu is not for the game */
+                if (read_buttons())
+                    buttons = 0;
+                else
+                    let_go = false;
+            }
             if (buttons || start)
             {
                 if (tour_step >= 0)
@@ -594,14 +869,32 @@ void                        jo_main(void)
             hold = (buttons & 48) == 48 ? hold + 1 : 0;
             if (hold == TOUR_HOLD)
                 tour_wait = true;
-            if (tour_wait && !buttons)
+            if (tour_wait && !buttons && !let_go)
             {
                 /* starts when the buttons are let go */
                 tour_wait = false;
                 tour_start();
                 tour_done = tour_step >= 0;
             }
-            if (tour_step < 0)
+            if (PHOTO)
+            {
+                buttons = photo_buttons;
+                show_numbers = false;
+            }
+            if (DEMO)
+            {
+                buttons = QSat_Demo(frames & 1);
+                show_numbers = false;
+                if (demo_on && !demo_from && buttons)
+                    demo_from = sat_ticks();
+                if (q_intermission && !demo_time)
+                {
+                    demo_time = (sat_ticks() - demo_from) / 100;
+                    if (DIAG)
+                        jo_printf(12, 27, "played in %d.%d seconds", demo_time / 10, demo_time % 10);
+                }
+            }
+            if (tour_step < 0 && !paused)
                 QSat_Input(buttons);
             if (tour_step >= 0)
                 tour_camera();
@@ -618,14 +911,26 @@ void                        jo_main(void)
             /* sharpen textures with the time the last picture had left */
             r_tex_budget = last_work < 18 ? 12288 : last_work < 24 ? 6144 : 3072;
             R_Sat_Frame();
-            show_messages();
-            t_cut += r_stat_cutticks;
-            n_cut += r_stat_cut;
-            n_missing += r_stat_missing;
+            if (!paused && !PHOTO)
+                show_messages();
+            tint_screen(PHOTO ? 0 : r_hud_tint);
             t2 = jo_get_ticks();
             R_Sat_Emit();
             t3 = jo_get_ticks();
             last_work = (int)(t3 - t0) - (int)r_stat_cutticks;
+        }
+        if (DIAG)
+        {
+            dg_cost2 = dg_cost1; dg_q2 = dg_q1;
+            dg_cost1 = dg_cost; dg_q1 = r_stat_quads;
+            dg_cost = 0;
+            if (active && !(pictures & 15))
+            {
+                jo_printf(0, 2, "fields %d late %d  ", dg_fields, dg_late);
+                jo_printf(0, 3, "cost: ok up to %d, late from %d  ", dg_okmax, dg_latemin);
+                jo_printf(0, 4, "quads: ok up to %d, late from %d  ", dg_qmax, dg_qmin);
+                jo_printf(0, 5, "last late: at %d of %d cost %d  ", dg_latecmd, dg_lateq, dg_latecost);
+            }
         }
         jo_core_run_frame();
         t4 = jo_get_ticks();
@@ -645,17 +950,17 @@ void                        jo_main(void)
         t_build += t2 - t1;
         t_emit += t3 - t2;
         t_jo += t4 - t3;
-        if (active && (frames & 31) == 0 && (tour_step >= 0 || !tour_done))
+        if (active && (pictures & 31) == 0 && (tour_step >= 0 || !tour_done))
         {
             vb = jo_core_get_vblank_count();
             fps10 = (vb != vb_mark) ? (32 * 600) / (int)(vb - vb_mark) : 0;
             vb_mark = vb;
-            jo_printf(0, 0, "%s  faces %d quads %d  fps %d.%d    ", r_textured ? "TEXTURED" : "FLAT", r_stat_faces, r_stat_quads, fps10 / 10, fps10 % 10);
-            jo_printf(0, 1, "ms: game %d build %d cut %d emit %d jo %d    ", t_game / 32, t_build / 32, t_cut / 32, t_emit / 32, t_jo / 32);
             QSat_PlayerInfo(map, &skill, &health, &px, &py, &pz);
-            jo_printf(0, 28, "%s skill %d health %d at %d %d %d      ", map, skill, health, px, py, pz);
-            jo_printf(0, 29, "heap %d KB cut %d miss %d load %d s   ", heapused / 1024, n_cut / 32, n_missing / 32, load_time);
-            t_cut = n_cut = n_missing = 0;
+            if (show_numbers)
+            {
+                jo_printf(0, 0, "%d.%d FPS  game %d draw %d jo %d  q %d m %d ", fps10 / 10, fps10 % 10, t_game / 32, t_build / 32, t_jo / 32, r_stat_quads, r_stat_ents);
+                jo_printf(0, 1, "%s %d %d %d  load %ds mem %d %d  ", map, px, py, pz, load_time, heapused / 1024, QSat_LowUsed() / 1024);
+            }
             t_game = t_build = t_emit = t_jo = 0;
         }
     }

@@ -512,29 +512,25 @@ along an axis (most of them) cost one subtract. The rest cost three multiplies.
 */
 static int SV_HullPointContentsFixed (hull_t *hull, int num, fixed_t *p)
 {
-	fixed64_t	d;
 	dclipnode_t	*node;
 	mplane_t	*plane;
 
 	while (num >= 0)
 	{
+#ifdef PARANOID
 		if (num < hull->firstclipnode || num > hull->lastclipnode)
 			Sys_Error ("SV_HullPointContents: bad node number");
+#endif
 
 		node = hull->clipnodes + num;
 		plane = hull->planes + node->planenum;
 
 		if (plane->type < 3)
-			d = (fixed64_t)p[plane->type] - plane->fdist;
+			num = node->children[p[plane->type] < plane->fdist];
 		else
-			d = FracMul64 (plane->fnormal[0], p[0])
+			num = node->children[FracMul64 (plane->fnormal[0], p[0])
 				+ FracMul64 (plane->fnormal[1], p[1])
-				+ FracMul64 (plane->fnormal[2], p[2])
-				- plane->fdist;
-		if (d < 0)
-			num = node->children[1];
-		else
-			num = node->children[0];
+				+ FracMul64 (plane->fnormal[2], p[2]) < plane->fdist];
 	}
 
 	return num;

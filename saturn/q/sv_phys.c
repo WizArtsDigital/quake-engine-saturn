@@ -113,6 +113,23 @@ qboolean SV_RunThink (edict_t *ent);
 void SV_Impact (edict_t *e1, edict_t *e2);
 void SV_CheckWaterTransition (edict_t *ent);
 
+#ifdef SATURN_RENDER
+// The last moment of this step, as the bits of a float: positive floats can be
+// compared as whole numbers. Worked out once per step.
+static int	sv_thinklimit;
+
+static void SV_ThinkLimit (void)
+{
+	double		end = sv.time + host_frametime;
+	floatbits_t	b;
+
+	b.f = (float)end;
+	if ((double)b.f > end)
+		b.i--;
+	sv_thinklimit = b.i;
+}
+#endif
+
 // 0.1 units per second. Slower than this along an axis counts as stopped.
 #define	FIXED_STOP_EPSILON	(FIXED_ONE / 10)
 
@@ -613,6 +630,12 @@ qboolean SV_RunThink (edict_t *ent)
 {
 	float	thinktime;
 
+#ifdef SATURN_RENDER
+	int		bits = *(int *)&ent->v.nextthink;
+
+	if (bits <= 0 || bits > sv_thinklimit)
+		return true;
+#endif
 	thinktime = ent->v.nextthink;
 	if (thinktime <= 0 || thinktime > sv.time + host_frametime)
 		return true;
@@ -1695,6 +1718,22 @@ SV_CheckWaterTransition
 void SV_CheckWaterTransition (edict_t *ent)
 {
 	int		cont;
+#ifdef SATURN_RENDER
+// SATURN PORT: it did not move, so it is still as wet as last time
+	if (ent->wet_calm && !memcmp (ent->wet_org, ent->v.origin, 12))
+	{
+		if (ent->wet_calm == 3)
+			return;
+		ent->wet_calm++;
+		cont = ent->wet_cont;
+	}
+	else
+	{
+		ent->wet_calm = 1;
+		memcpy (ent->wet_org, ent->v.origin, 12);
+		cont = ent->wet_cont = SV_PointContents (ent->v.origin);
+	}
+#else
 #ifdef QUAKE2
 	vec3_t	point;
 	
@@ -1704,6 +1743,7 @@ void SV_CheckWaterTransition (edict_t *ent)
 	cont = SV_PointContents (point);
 #else
 	cont = SV_PointContents (ent->v.origin);
+#endif
 #endif
 	if (!ent->v.watertype)
 	{	// just spawned here
@@ -2031,9 +2071,16 @@ void SV_Physics (void)
 {
 	int		i;
 	edict_t	*ent;
+#ifndef SATURN_RENDER
+	int		movetype;
+#endif
 
 #ifdef SATURN_FIXED_PHYSICS
 	sv_frametime_frac = FloatToFrac ((float)host_frametime);
+#endif
+
+#ifdef SATURN_RENDER
+	SV_ThinkLimit ();
 #endif
 
 // let the progs know that a new frame has started
@@ -2056,6 +2103,7 @@ static void SV_PhysicsLoop (int i)
 {
 	edict_t		*ent;
 	unsigned int	start = sat_ticks ();
+	int		movetype;
 	int		first = sat_phys_split && i == 0;
 
 	sat_phys_i = -1;
@@ -2076,6 +2124,7 @@ static void SV_PhysicsLoop (int i)
 		if (ent->free)
 			continue;
 
+		movetype = FloatToInt (ent->v.movetype);
 		if (pr_global_struct->force_retouch)
 		{
 			SV_LinkEdict (ent, true);	// force retouch even for stationary
@@ -2083,25 +2132,25 @@ static void SV_PhysicsLoop (int i)
 
 		if (i > 0 && i <= svs.maxclients)
 			SV_Physics_Client (ent, i);
-		else if (ent->v.movetype == MOVETYPE_PUSH)
+		else if (movetype == MOVETYPE_PUSH)
 			SV_Physics_Pusher (ent);
-		else if (ent->v.movetype == MOVETYPE_NONE)
+		else if (movetype == MOVETYPE_NONE)
 			SV_Physics_None (ent);
 #ifdef QUAKE2
-		else if (ent->v.movetype == MOVETYPE_FOLLOW)
+		else if (movetype == MOVETYPE_FOLLOW)
 			SV_Physics_Follow (ent);
 #endif
-		else if (ent->v.movetype == MOVETYPE_NOCLIP)
+		else if (movetype == MOVETYPE_NOCLIP)
 			SV_Physics_Noclip (ent);
-		else if (ent->v.movetype == MOVETYPE_STEP)
+		else if (movetype == MOVETYPE_STEP)
 			SV_Physics_Step (ent);
-		else if (ent->v.movetype == MOVETYPE_TOSS 
-		|| ent->v.movetype == MOVETYPE_BOUNCE
+		else if (movetype == MOVETYPE_TOSS 
+		|| movetype == MOVETYPE_BOUNCE
 #ifdef QUAKE2
-		|| ent->v.movetype == MOVETYPE_BOUNCEMISSILE
+		|| movetype == MOVETYPE_BOUNCEMISSILE
 #endif
-		|| ent->v.movetype == MOVETYPE_FLY
-		|| ent->v.movetype == MOVETYPE_FLYMISSILE)
+		|| movetype == MOVETYPE_FLY
+		|| movetype == MOVETYPE_FLYMISSILE)
 			SV_Physics_Toss (ent);
 		else
 			Sys_Error ("SV_Physics: bad movetype %i", (int)ent->v.movetype);			

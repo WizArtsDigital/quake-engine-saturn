@@ -19,6 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "quakedef.h"
+#include "fixed.h"
 
 
 /*
@@ -449,84 +450,85 @@ while (1)
 		break;
 	
 	case OP_BITAND:
-		c->_float = (int)a->_float & (int)b->_float;
+		c->_float = IntToFloat (FloatToInt (a->_float) & FloatToInt (b->_float));
 		break;
 	
 	case OP_BITOR:
-		c->_float = (int)a->_float | (int)b->_float;
+		c->_float = IntToFloat (FloatToInt (a->_float) | FloatToInt (b->_float));
 		break;
 	
 		
+// SATURN PORT: true and false are written as the bits of 1.0 and 0.0, floats
+// are compared as whole numbers and moved without looking inside.
+#define	PR_BOOL(x)	c->_int = (x) ? 0x3f800000 : 0
+#define	PR_ORDER(i)	((i) >= 0 ? (i) : -((i) & 0x7fffffff))
+#define	PR_ISZERO(i)	(((i) & 0x7fffffff) == 0)
+#define	PR_SAME(x,y)	((x) == (y) || PR_ISZERO ((x) | (y)))
 	case OP_GE:
-		c->_float = a->_float >= b->_float;
+		PR_BOOL (PR_ORDER (a->_int) >= PR_ORDER (b->_int));
 		break;
 	case OP_LE:
-		c->_float = a->_float <= b->_float;
+		PR_BOOL (PR_ORDER (a->_int) <= PR_ORDER (b->_int));
 		break;
 	case OP_GT:
-		c->_float = a->_float > b->_float;
+		PR_BOOL (PR_ORDER (a->_int) > PR_ORDER (b->_int));
 		break;
 	case OP_LT:
-		c->_float = a->_float < b->_float;
+		PR_BOOL (PR_ORDER (a->_int) < PR_ORDER (b->_int));
 		break;
 	case OP_AND:
-		c->_float = a->_float && b->_float;
+		PR_BOOL (!PR_ISZERO (a->_int) && !PR_ISZERO (b->_int));
 		break;
 	case OP_OR:
-		c->_float = a->_float || b->_float;
+		PR_BOOL (!PR_ISZERO (a->_int | b->_int));
 		break;
 		
 	case OP_NOT_F:
-		c->_float = !a->_float;
+		PR_BOOL (PR_ISZERO (a->_int));
 		break;
 	case OP_NOT_V:
-		c->_float = !a->vector[0] && !a->vector[1] && !a->vector[2];
+		PR_BOOL (PR_ISZERO (((int *)a)[0] | ((int *)a)[1] | ((int *)a)[2]));
 		break;
 	case OP_NOT_S:
-		c->_float = !a->string || !pr_strings[a->string];
+		PR_BOOL (!a->string || !pr_strings[a->string]);
 		break;
 	case OP_NOT_FNC:
-		c->_float = !a->function;
+		PR_BOOL (!a->function);
 		break;
 	case OP_NOT_ENT:
-		c->_float = (PROG_TO_EDICT(a->edict) == sv.edicts);
+		PR_BOOL (PROG_TO_EDICT(a->edict) == sv.edicts);
 		break;
 
 	case OP_EQ_F:
-		c->_float = a->_float == b->_float;
+		PR_BOOL (PR_SAME (a->_int, b->_int));
+		break;
+	case OP_NE_F:
+		PR_BOOL (!PR_SAME (a->_int, b->_int));
 		break;
 	case OP_EQ_V:
-		c->_float = (a->vector[0] == b->vector[0]) &&
-					(a->vector[1] == b->vector[1]) &&
-					(a->vector[2] == b->vector[2]);
+	case OP_NE_V:
+		i = PR_SAME (((int *)a)[0], ((int *)b)[0]) &&
+			PR_SAME (((int *)a)[1], ((int *)b)[1]) &&
+			PR_SAME (((int *)a)[2], ((int *)b)[2]);
+		PR_BOOL (i == (st->op == OP_EQ_V));
 		break;
 	case OP_EQ_S:
-		c->_float = !strcmp(pr_strings+a->string,pr_strings+b->string);
-		break;
-	case OP_EQ_E:
-		c->_float = a->_int == b->_int;
-		break;
-	case OP_EQ_FNC:
-		c->_float = a->function == b->function;
-		break;
-
-
-	case OP_NE_F:
-		c->_float = a->_float != b->_float;
-		break;
-	case OP_NE_V:
-		c->_float = (a->vector[0] != b->vector[0]) ||
-					(a->vector[1] != b->vector[1]) ||
-					(a->vector[2] != b->vector[2]);
+		PR_BOOL (a->string == b->string || !strcmp(pr_strings+a->string,pr_strings+b->string));
 		break;
 	case OP_NE_S:
-		c->_float = strcmp(pr_strings+a->string,pr_strings+b->string);
+		c->_float = a->string == b->string ? 0 : strcmp(pr_strings+a->string,pr_strings+b->string);
+		break;
+	case OP_EQ_E:
+		PR_BOOL (a->_int == b->_int);
 		break;
 	case OP_NE_E:
-		c->_float = a->_int != b->_int;
+		PR_BOOL (a->_int != b->_int);
+		break;
+	case OP_EQ_FNC:
+		PR_BOOL (a->function == b->function);
 		break;
 	case OP_NE_FNC:
-		c->_float = a->function != b->function;
+		PR_BOOL (a->function != b->function);
 		break;
 
 //==================
@@ -653,7 +655,7 @@ while (1)
 #else
 		ed->v.nextthink = pr_global_struct->time + 0.1;
 #endif
-		if (a->_float != ed->v.frame)
+		if (a->_int != *(int *)&ed->v.frame)
 		{
 			ed->v.frame = a->_float;
 		}

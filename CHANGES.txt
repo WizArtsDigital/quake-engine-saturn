@@ -190,3 +190,76 @@ Checked with a scripted player on the PC: Easy, Normal and Hard each set the
   in the Start map before the last fix, 29.5 to 30 after it.
 Not done: monsters, items, weapons and torches are not drawn; no sound;
   liquids and sky do not move; E1M1 onward not played through by hand.
+
+Dec 25, 2026 - the shareware episode: monsters, weapons, status bar, sound
+Data: the shareware PAK0.PAK of the Quake (USA) disc already in the project.
+New files:
+  sat_model.h    monsters, items, weapons, torches, flames, blood, sparks,
+                 explosions, lightning and the status bar
+  sat_events.c   reads what the game tells the player's screen (id's network
+                 messages) on the spot; end of level and end of episode text
+  sat_sound.c    which sound plays where, how loud, from which side
+  sat_float.c    faster software floats, bit for bit the same results
+                 (200 million random pairs compared with a PC's hardware)
+  tools: make_models.py, make_sounds.py (write MODELS.DAT and SOUNDS.DAT)
+Picture: the whole 704 x 480, no black bars.
+Data on the disc: textures for all nine maps, MODELS.DAT, SOUNDS.DAT.
+  Textures and models live in the Saturn's own 1 MB of slow RAM.
+Pad: Y next weapon, Start pause. In the pause: X numbers on/off, Y next
+  level, A speed test.
+Changes to id's files (under SATURN_RENDER):
+  sv_main.c, pr_cmds.c   sounds go straight to the sound chip
+  pr_exec.c   true/false and comparisons without float math
+  sv_phys.c   thinking times compared as whole numbers; a thing that did not
+              move is not asked again whether it is in water
+  pr_cmds.c   checkclient remembers where a monster stands
+  model.c, world.c   point lookups in whole numbers
+  The outcome is the same: positions, health and frames of everything on all
+  nine maps after 7200 pictures of play match the version before.
+Measured in Kronos: E1M1 loads in 17 seconds, the others in 8 to 18.
+  Game logic in E1M1 22 ms a picture before, 8 ms now.
+  Speed test in E1M1 (full turn at 23 monsters' places): 26 a second
+  textured, 28 flat; 473 of 2070 textured pictures late.
+  At the start points: start 25.6, e1m1 30, e1m2 22.5, e1m3 28.6, e1m4 23.4,
+  e1m5 20.8, e1m6 30, e1m7 24.9, e1m8 20.2.
+Checked with a scripted player on the PC: fights, every weapon, the exits of
+  every map, the end of the episode.
+Not done: sound not listened to yet; music; Quake's own menus, saving;
+  liquids and sky do not move; the boss fight not played; not tried on a
+  real Saturn; the second SH-2 still does only Jo's sorting and copying.
+
+Dec 25, 2026 (evening) - screenshots, and white
+sat_photo.c, sat_photo.h (new): with PHOTO set to 1 in main.c the game poses
+  itself for screenshots, 20 seconds a picture. 0 is the normal game.
+Fixed: pure white (color 254, such as the lamps in E1M1) came out black. The
+  VDP2 takes that number for a shadow. White is at 255 on the Saturn now, in
+  the palette, all textures and models, and the two tools that write them.
+  Checked in Kronos in E1M1.
+
+Dec 25, 2026 (night) - the game plays itself, sound fixed, fewer pieces
+sat_demo.c, sat_demo.h (new): with DEMO set to 1 in main.c the game plays E1M1
+  by itself, with the same controls and rules as a player: follows a route,
+  aims, shoots, presses the buttons, fetches health and shells. 0 is the
+  normal game. On the PC it finishes 34 of 40 runs.
+sat_player.c, pr_cmds.c, sv_move.c: one row of chance numbers for all game
+  logic (Sat_Rand), so that a run can be repeated exactly.
+Fixed, sat_sound.c: in E1M1 the shotgun, pickups and soldiers were silent. The
+  sounds of a map do not all fit into the 512 KB of sound memory, and what
+  came last in the alphabet was left out without a word. Now what fights goes
+  in first, then doors, then background humming, then what is rarely heard.
+  Left out in E1M1: 19 rare ones (power-ups that are not there, drowning).
+Fixed, sat_tex.h: status bar and weapon vanished for a moment in busy places.
+  Kronos 2.1.5 counts nearly every textured piece as 1000 steps, whatever its
+  size, and stops drawing when the time is up; the nearest things come last.
+  - Pieces of near walls are joined: 4 instead of 16. 1.2 ms faster a picture.
+  - With more than 600 pieces in view, those hidden behind near walls are left
+    out. Looking costs about 2 ms, so not in simpler views.
+  Host test: pictures over the limit 9.3 % before, 0.3 % now.
+Listened to by comparing the recording with id's files: right sounds, right
+  speed, the shot within 0.04 s of the flash.
+Recorded run in Kronos: 89 s of game time took 118 s, about 23 pictures a
+  second on average. The goal is a steady 30.
+
+Dec 26, 2026 - repo update
+sv_phys.c, pr_cmds.c, sv_move.c: build again in the PC test program too. The
+  Saturn build is unchanged by this.

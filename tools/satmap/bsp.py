@@ -1,5 +1,5 @@
 # Quake Engine - Sega Saturn port
-# bsp.py: reads PAK and BSP files for make_satmap.py. Written for this port. GPL v2 or later.
+# bsp.py: reads PAK and BSP files for the other tools. Written for this port. GPL v2 or later.
 import struct, numpy as np
 def pak(path):
     d=open(path,'rb').read(); o,l=struct.unpack('<ii',d[4:12]); f={}

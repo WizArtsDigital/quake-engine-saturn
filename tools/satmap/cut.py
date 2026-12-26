@@ -1,5 +1,5 @@
 # Quake Engine - Sega Saturn port
-# cut.py: cuts faces into four sided pieces for make_satmap.py. Written for this port. GPL v2 or later.
+# cut.py: cuts faces into four sided pieces for the other tools. Written for this port. GPL v2 or later.
 import numpy as np
 from bsp import *
 def clean(p):               # drop repeated and collinear corners (left by id's map compiler)

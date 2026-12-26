@@ -903,7 +903,7 @@ to call ED_CallSpawnFunctions () to let the objects initialize themselves.
 ================
 */
 #ifdef SATURN_RENDER
-int			sat_monsters = 0;	// SATURN PORT: 1 puts them back
+int			sat_monsters = 1;	// SATURN PORT: 0 leaves them out
 int			sat_spots[40][3];
 int			sat_numspots;
 #endif
@@ -969,9 +969,8 @@ void ED_LoadFromFile (char *data)
 		}
 
 #ifdef SATURN_RENDER
-	// SATURN PORT: monsters are not drawn yet, and an enemy nobody can see is
-	// no fun. Leave them out, but remember the places for the speed test.
-		if (!sat_monsters && !strncmp (pr_strings + ent->v.classname, "monster_", 8))
+	// SATURN PORT: remember where the monsters start, for the speed test
+		if (!strncmp (pr_strings + ent->v.classname, "monster_", 8))
 		{
 			if (sat_numspots < 40)
 			{
@@ -979,9 +978,12 @@ void ED_LoadFromFile (char *data)
 					sat_spots[sat_numspots][i] = (int)ent->v.origin[i];
 				sat_numspots++;
 			}
-			ED_Free (ent);
-			inhibit++;
-			continue;
+			if (!sat_monsters)
+			{
+				ED_Free (ent);
+				inhibit++;
+				continue;
+			}
 		}
 #endif
 

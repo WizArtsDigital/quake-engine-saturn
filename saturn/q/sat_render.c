@@ -11,7 +11,7 @@ Saturn's VDP1, which has no depth buffer:
   2. walk the BSP tree near to far, collecting the faces that are
      visible and face the camera
   3. clip each face to the view (near plane and the four edges of the
-     letterboxed picture), project it, cut it into quads
+     picture), project it, cut it into quads
   4. hand the quads over far to near, so near ones cover far ones
 
 Everything per vertex is integer math. One color per face for now:
@@ -26,14 +26,14 @@ New file, written for this port. GPL v2 or later.
 /* ---- supplied by main.c ---- */
 extern void	sat_quad (int *xy, int color, int order);	/* xy: 4 points in pixels; order: 0 = nearest */
 
-/* The picture: 704 x 480 screen, 704 x 360 letterboxed image (RE4 style) */
+/* The picture: the whole 704 x 480 screen */
 #define	R_WIDTH		704
 #define	R_HEIGHT	480
 #define	R_CX		352
 #define	R_CY		240
-#define	R_HALFH		180		/* half of the 360 visible lines */
+#define	R_HALFH		240
 
-#define	R_MAXQUADS	900		/* VDP1 command budget per frame */
+#define	R_MAXQUADS	970		/* VDP1 command budget per frame */
 #define	R_MAXFACES	2048
 #define	R_MAXPOLY	72		/* 64 edges + the clip planes */
 #define	R_NEAR		(4 << 4)	/* near plane, 4 units, in 28.4 */
@@ -95,6 +95,7 @@ static rquad_t		r_quads[R_MAXQUADS];
 static int		r_numquads;
 
 int	r_stat_faces, r_stat_quads, r_stat_leaf;
+int	r_sound_org[3], r_sound_ambient[2];
 int	r_textured = 1;			/* 0: flat colors, to compare the speed */
 
 /* ------------------------------------------------------------------ */
@@ -134,6 +135,8 @@ void R_Sat_Init (void)
 void R_Sat_GetPalette (byte *rgb768)
 {
 	memcpy (rgb768, r_palette, 768);
+	/* the VDP2 takes color 254 of an 8 bit picture for a shadow: white is at 255 on the Saturn */
+	memcpy (rgb768 + 255 * 3, r_palette + 254 * 3, 3);
 }
 
 /* Called while a map's textures are being loaded: average color of one texture. */
@@ -180,6 +183,9 @@ static int R_FaceVertex (model_t *m, msurface_t *s, int i)
 
 /* Build the per-map tables the first time a new map is seen. */
 static void T_NewMap (char *mapname);
+extern void SatS_NewMap (void);
+static int M_NewMap (void);
+static int t_modelbytes;
 
 static void R_Sat_NewMap (void)
 {
@@ -227,6 +233,8 @@ static void R_Sat_NewMap (void)
 		r_facecolor[i] = (byte)c;
 	}
 
+	SatS_NewMap ();
+	t_modelbytes = M_NewMap ();
 	T_NewMap (m->name);
 
 	r_nodepos = Hunk_AllocName (m->numnodes * sizeof(rnodepos_t), "satnodes");
@@ -313,7 +321,7 @@ static void R_SetupView (void)
 }
 
 /* true when the box is completely outside one edge of the picture */
-static qboolean R_CullBox (short *mm)
+static int R_CullBox (short *mm)
 {
 	int	p, x, y, z;
 
@@ -490,6 +498,9 @@ static void R_AddQuad (short *p0, short *p1, short *p2, short *p3, int color)
 }
 
 #include "sat_tex.h"
+static int R_CullBox (short *mm);
+static fixed64_t R_PointDist (rvert_t *p, mplane_t *plane);
+#include "sat_model.h"
 
 /* Signed distance of a point (28.4) to a plane, in 16.16. */
 static fixed64_t R_PointDist (rvert_t *p, mplane_t *plane)
@@ -724,6 +735,12 @@ static void R_DrawAll (void (*draw) (msurface_t *))
 		{
 			for (; left && pf->pos <= i; left--, pf++)
 			{
+				if (!pf->surf)
+				{
+					r_cam = world;
+					M_DrawEnt (pf->part);
+					continue;
+				}
 				/* the part has moved: same as the camera having moved the other way */
 				r_cam = r_partcam[pf->part];
 				r_vertstamp = base + 1 + pf->part;
@@ -759,6 +776,10 @@ int R_Sat_Frame (void)
 	r_camu.z = r_cam.z >> 4;
 
 	leaf = R_ViewLeaf ();
+	/* where the player's ears are (sat_sound.c) */
+	r_sound_org[0] = r_camu.x; r_sound_org[1] = r_camu.y; r_sound_org[2] = r_camu.z;
+	r_sound_ambient[0] = leaf->ambient_sound_level[0];
+	r_sound_ambient[1] = leaf->ambient_sound_level[1];
 	r_stat_leaf = leaf - r_world->leafs;
 	if (leaf != r_oldleaf)
 	{
@@ -769,6 +790,8 @@ int R_Sat_Frame (void)
 	}
 	R_WalkNode (r_world->nodes);
 	R_AddParts ();
+	if (t_ready && r_textured)
+		M_AddEnts ();
 
 	/* nearest faces first, until the quad budget is spent */
 	r_stat_cut = r_stat_missing = r_stat_split = r_stat_coarse = t_spent = 0;
@@ -779,6 +802,11 @@ int R_Sat_Frame (void)
 		t_budget = t_fill ? 1 << 30 : r_tex_budget;
 		t_fill = 0;
 		/* these go straight to the hardware side, nearest first, with their depth */
+		r_stat_entquads = 0;
+		r_numlast = r_stat_quads;
+		C_Clear ();
+		M_DrawHud ();
+		M_DrawWeapon ();
 		R_DrawAll (T_DrawFace);
 		r_stat_faces = r_numfaces;
 		r_stat_quads = r_numquads;

@@ -24,7 +24,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 extern int	sat_phys_split, sat_phys_halves;
 extern void	SV_PhysicsRest (void);
 extern void	Sat_RunClient (void);
-extern void	Sat_EndClient (void);
+extern void	Sat_ReadEvents (void);
+extern void	SatS_Update (void);
 extern void	Sat_PlayerMoved (void);
 #endif
 #include "r_local.h"
@@ -645,7 +646,8 @@ void Host_ServerFrame (void)
 // send all messages to the clients
 #ifdef SATURN_RENDER
 	Sat_PlayerMoved ();
-	Sat_EndClient ();
+	Sat_ReadEvents ();
+	SatS_Update ();
 #else
 	SV_SendClientMessages ();
 #endif
@@ -668,6 +670,7 @@ void Host_FrameRest (void)
 	if (setjmp (host_abortserver) )
 		return;
 	SV_PhysicsRest ();
+	Sat_ReadEvents ();
 }
 #endif
 

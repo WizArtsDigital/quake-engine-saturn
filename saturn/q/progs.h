@@ -43,6 +43,11 @@ typedef struct edict_s
 	entity_state_t	baseline;
 	
 	float		freetime;			// sv.time when the object was freed
+#ifdef SATURN_RENDER
+// SATURN PORT: answers that stay true while the entity does not move
+	int			wet_org[3], wet_cont, wet_calm;	// SV_CheckWaterTransition
+	int			view_org[3], view_leaf;			// PF_checkclient
+#endif
 	entvars_t	v;					// C exported fields from progs
 // other fields from progs come immediately after
 } edict_t;

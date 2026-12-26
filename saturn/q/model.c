@@ -23,6 +23,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // on the same machine.
 
 #include "quakedef.h"
+#include "fixed.h"
 #include "r_local.h"
 
 model_t	*loadmodel;
@@ -86,11 +87,30 @@ mleaf_t *Mod_PointInLeaf (vec3_t p, model_t *model)
 	mnode_t		*node;
 	float		d;
 	mplane_t	*plane;
+#ifdef SATURN_RENDER
+	int			fp[3], side;		// SATURN PORT: whole number math
+#endif
 	
 	if (!model || !model->nodes)
 		Sys_Error ("Mod_PointInLeaf: bad model");
 
 	node = model->nodes;
+#ifdef SATURN_RENDER
+	fp[0] = FloatToFixed (p[0]);
+	fp[1] = FloatToFixed (p[1]);
+	fp[2] = FloatToFixed (p[2]);
+	while (node->contents >= 0)
+	{
+		plane = node->plane;
+		if (plane->type < 3)
+			side = fp[plane->type] <= plane->fdist;
+		else
+			side = FracMul64 (plane->fnormal[0], fp[0]) + FracMul64 (plane->fnormal[1], fp[1])
+				+ FracMul64 (plane->fnormal[2], fp[2]) <= plane->fdist;
+		node = node->children[side];
+	}
+	return (mleaf_t *)node;
+#endif
 	while (1)
 	{
 		if (node->contents < 0)
@@ -329,9 +349,10 @@ model_t *Mod_LoadModel (model_t *mod, qboolean crash)
 	}
 #endif
 #ifdef SATURN_RENDER
-	if (strlen (mod->name) > 4 && !Q_strcasecmp (mod->name + strlen (mod->name) - 4, ".mdl"))
+	if (strlen (mod->name) > 4 && (!Q_strcasecmp (mod->name + strlen (mod->name) - 4, ".mdl")
+		|| !Q_strcasecmp (mod->name + strlen (mod->name) - 4, ".spr")))
 	{
-		// SATURN PORT: these shapes (monsters, weapons, torches) are not drawn yet.
+		// SATURN PORT: the renderer has its own version of these (MODELS.DAT).
 		// The game only needs their size, and that is the same for all of them.
 		mod->type = mod_alias;
 		mod->needload = NL_PRESENT;

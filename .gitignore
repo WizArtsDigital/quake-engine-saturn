@@ -3,6 +3,8 @@
 *.PAK
 # Made from the game data by tools/satmap
 *.SAT
+*.DAT
+*.bmp
 # Build output
 *.o
 *.d

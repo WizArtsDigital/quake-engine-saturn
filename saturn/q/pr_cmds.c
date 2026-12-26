@@ -20,7 +20,13 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 #ifdef SATURN_RENDER
+extern int	Sat_Rand (void);	// SATURN PORT: sat_player.c
+#else
+#define	Sat_Rand	rand		// the PC test build
+#endif
+#ifdef SATURN_RENDER
 extern void	sat_message (char *text, int center);
+extern void	SatS_AddStatic (float *pos, int sfx, float vol, float atten);
 #endif
 
 #define	RETURN_EDICT(e) (((int *)pr_globals)[OFS_RETURN] = EDICT_TO_PROG(e))
@@ -482,7 +488,7 @@ void PF_random (void)
 {
 	float		num;
 		
-	num = (rand ()&0x7fff) / ((float)0x7fff);
+	num = (Sat_Rand ()&0x7fff) / ((float)0x7fff);
 	
 	G_FLOAT(OFS_RETURN) = num;
 }
@@ -538,6 +544,10 @@ void PF_ambientsound (void)
 		return;
 	}
 
+#ifdef SATURN_RENDER
+	SatS_AddStatic (pos, soundnum, vol, attenuation);	// SATURN PORT
+	return;
+#endif
 // add an svc_spawnambient command to the level signon packet
 
 	MSG_WriteByte (&sv.signon,svc_spawnstaticsound);
@@ -769,6 +779,13 @@ void PF_checkclient (void)
 	vec3_t	view;
 	
 // find a new check if on a new frame
+#ifdef SATURN_RENDER
+	static double	asked;		// SATURN PORT: the answer is the same for a whole step
+
+	if (!memcmp (&asked, &sv.time, sizeof(asked)) && sv.lastcheck)
+		;
+	else
+#endif
 	if (sv.time - sv.lastchecktime >= 0.1)
 	{
 		sv.lastcheck = PF_newcheckclient (sv.lastcheck);
@@ -785,9 +802,21 @@ void PF_checkclient (void)
 
 // if current entity can't possibly see the check entity, return 0
 	self = PROG_TO_EDICT(pr_global_struct->self);
+#ifdef SATURN_RENDER
+	asked = sv.time;
+	if (self->view_leaf && !memcmp (self->view_org, self->v.origin, 12))
+		l = self->view_leaf - 2;
+	else
+#endif
+	{
 	VectorAdd (self->v.origin, self->v.view_ofs, view);
 	leaf = Mod_PointInLeaf (view, sv.worldmodel);
 	l = (leaf - sv.worldmodel->leafs) - 1;
+#ifdef SATURN_RENDER
+	memcpy (self->view_org, self->v.origin, 12);
+	self->view_leaf = l + 2;
+#endif
+	}
 	if ( (l<0) || !(checkpvs[l>>3] & (1<<(l&7)) ) )
 	{
 c_notvis++;

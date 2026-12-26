@@ -22,6 +22,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "quakedef.h"
 #ifdef SATURN_RENDER
 extern void	sat_loading (char *map);
+extern void	SatS_Start (int ent, int channel, int sfx, int *org, int vol, int atten);
+extern void	SatS_ClearStatics (void);
+extern int	q_intermission;
 #endif
 
 server_t		sv;
@@ -152,6 +155,16 @@ void SV_StartSound (edict_t *entity, int channel, char *sample, int volume,
     
 	ent = NUM_FOR_EDICT(entity);
 
+#ifdef SATURN_RENDER
+	{	// SATURN PORT: straight to the sound chip
+		int	org[3];
+
+		for (i=0 ; i<3 ; i++)
+			org[i] = (int)(entity->v.origin[i]+0.5f*(entity->v.mins[i]+entity->v.maxs[i]));
+		SatS_Start (ent, channel, sound_num, org, volume, (int)(attenuation*64));
+		return;
+	}
+#endif
 	channel = (ent<<3) | channel;
 
 	field_mask = 0;
@@ -1072,6 +1085,8 @@ void SV_SpawnServer (char *server)
 	Con_DPrintf ("SpawnServer: %s\n",server);
 	svs.changelevel_issued = false;		// now safe to issue another
 #ifdef SATURN_RENDER
+	SatS_ClearStatics ();
+	q_intermission = 0;
 	sat_loading (server);	// SATURN PORT: the loading screen
 #endif
 
