@@ -1,3 +1,10 @@
+/*
+Quake Engine - Sega Saturn port
+sat_demo.h: the route of the self-playing game through E1M1 (see sat_demo.c):
+x, y, z and what to do there.
+
+New file, written for this port. GPL v2 or later.
+*/
 {488, 24, 26, 0},
 {488, 392, 26, 0},
 {392, 552, 26, 0},

@@ -263,3 +263,8 @@ Recorded run in Kronos: 89 s of game time took 118 s, about 23 pictures a
 Dec 26, 2026 - repo update
 sv_phys.c, pr_cmds.c, sv_move.c: build again in the PC test program too. The
   Saturn build is unchanged by this.
+
+Dec 26, 2026 - version 1.0
+The proof of concept, kept as it is from here on. No change to the program:
+license notices in sat_demo.h and sat_photo.h, and a link to id's repository
+in the README.

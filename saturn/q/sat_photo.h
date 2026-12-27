@@ -1,3 +1,9 @@
+/*
+Quake Engine - Sega Saturn port
+sat_photo.h: the places for the posed screenshots (see sat_photo.c).
+
+New file, written for this port. GPL v2 or later.
+*/
 {"start", 544, 288, 28, 90, 0, 0, 12, 0},
 {"start", 694, 700, -39, 4, -6, 0, 12, 0},
 {"start", 900, 900, -31, 248, -6, 0, 12, 0},

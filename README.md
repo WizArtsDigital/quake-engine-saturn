@@ -1,8 +1,8 @@
 # Quake Engine for Sega Saturn
 
-A port of id Software's Quake engine to the Sega Saturn. The engine core is id's own code. The software renderer is replaced by a new one that draws with the Saturn's VDP1.
+A port of id Software's [Quake engine](https://github.com/id-Software/Quake) to the Sega Saturn. The engine core is id's own code. The software renderer is replaced by a new one that draws with the Saturn's VDP1.
 
-The goal is the engine, not the game: it is the base for an original first person survival horror game.
+This is version 1.0, a playable proof of concept. It is kept as it is, for others to study and build on; only fixes are added here.
 
 This repo has no Quake game data in it. You need your own copy.
 
