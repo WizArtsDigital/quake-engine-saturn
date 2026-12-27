@@ -2,6 +2,8 @@
 
 A port of id Software's [Quake engine](https://github.com/id-Software/Quake) to the Sega Saturn. The engine core is id's own code. The software renderer is replaced by a new one that draws with the Saturn's VDP1.
 
+It runs on top of [Jo Engine](https://www.jo-engine.org/), which starts the Saturn, sets the screen mode, passes the drawing list to the VDP1 (using the second SH-2), reads the controller and the CD, and prints text. Jo Engine's own 3D and audio parts are not used: the renderer and the sound driver were written for this port.
+
 This is version 1.0, a playable proof of concept. It is kept as it is, for others to study and build on; only fixes are added here.
 
 This repo has no Quake game data in it. You need your own copy.
