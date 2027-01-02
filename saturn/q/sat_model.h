@@ -106,6 +106,15 @@ static void M_Swap (rmodel_t *m, int bytes)
 #endif
 }
 
+/* The color tables are at the start of a model's images: mark their colors (see SAT_LUTBANK) */
+static void M_MarkTables (unsigned int *p, mhead_t *h, int hud)
+{
+	int	i, n = hud ? h->numentries * 8 : (h->numskins ? h->numskins : 1) * 128;
+
+	for (i = 0; i < n; i++)
+		p[i] |= SAT_LUTBANK;
+}
+
 /* Load the models this map uses. Returns how much VDP1 memory they took at the top end. */
 static int M_NewMap (void)
 {
@@ -191,9 +200,11 @@ static int M_NewMap (void)
 			m_models[i].bytes = k;
 			m_lowused += k;
 			Sys_FileRead (h, m_models[i].images, k);
+			M_MarkTables (m_models[i].images, m_models[i].h, 0);
 			continue;
 		}
 		Sys_FileRead (h, buf, k);
+		M_MarkTables (buf, m_models[i].h, i == 0);
 		out = (volatile unsigned int *)(sat_vram + at);
 		at += k;
 		for (k >>= 2, i = 0; i < k; i++)
@@ -283,40 +294,10 @@ static int M_LightLevel (edict_t *e)
 	return m_light[n];
 }
 
-/* Slot something at p into the world's near to far list. part: what R_DrawAll gets to see. */
+/* Slot something at p into the world's near to far order. part: what the walk gets to see. */
 static int M_Slot (int part, rvert_t *at)
 {
-	mnode_t		*node;
-	rnodepos_t	*np;
-	rpartface_t	t, *pf;
-	rvert_t		p = *at;
-	int		j, side, lo = 0;
-
-	if (r_numpartfaces >= R_MAXPARTFACES)
-		return 0;
-	for (node = r_world->nodes; node->contents >= 0; node = node->children[side])
-	{
-		np = &r_nodepos[node - r_world->nodes];
-		if ((np->stamp >> 1) != r_framestamp)
-			break;
-		side = R_PointDist (&p, node->plane) >= 0 ? 0 : 1;
-		if (side != (np->stamp & 1))
-			lo = np->far;
-	}
-	t.surf = NULL;
-	t.part = part;
-	t.pos = lo;
-	p.x -= r_cam.x; p.y -= r_cam.y; p.z -= r_cam.z;
-	t.dist = (p.x < 0 ? -p.x : p.x) + (p.y < 0 ? -p.y : p.y) + (p.z < 0 ? -p.z : p.z);
-	for (j = r_numpartfaces++; j > 0; j--)
-	{
-		pf = &r_partfaces[j - 1];
-		if (pf->pos < t.pos || (pf->pos == t.pos && pf->dist <= t.dist))
-			break;
-		r_partfaces[j] = *pf;
-	}
-	r_partfaces[j] = t;
-	return t.dist;
+	return R_AddItem (NULL, part, at);
 }
 
 /* kind 0: sparks or blood, 1: explosion, 2: slow glitter. org in whole units, dir times 16. */
@@ -691,6 +672,37 @@ static void M_DrawSprite (rmodel_t *m, rent_t *r, int *pos)
 	sat_seethrough (xy, ((m->vram + 512) >> 3) + s->img, s->w8 << 3, s->h8, m->vram >> 3, r_numquads++);
 }
 
+/* Is it behind something? Asked when its turn comes. */
+static int M_EntHidden (int part)
+{
+	rent_t	*r = &m_ents[part];
+	int	dx, dy, dz, pos[3];
+
+	if (part >= M_FXBURST)
+		return 0;
+	dx = r->x - r_cam.x; dy = r->y - r_cam.y; dz = r->z - r_cam.z;
+	pos[0] = (dx * r_right[0] + dy * r_right[1] + dz * r_right[2]) >> 12;
+	pos[1] = (dx * r_up[0] + dy * r_up[1] + dz * r_up[2]) >> 12;
+	pos[2] = (dx * r_fwd[0] + dy * r_fwd[1] + dz * r_fwd[2]) >> 12;
+	/* behind something? The box M_AddEnts gives it, a bit wider: whichever way he looks */
+	if (pos[2] > 80 << 4)
+	{
+		int	w, h, x, y;
+
+		dx = (R_CX << 12) / pos[2];
+		dy = (R_CX << 12) / (pos[2] - (57 << 4));		/* its near side is bigger */
+		x = pos[0] < 0 ? -pos[0] : pos[0];
+		y = pos[1] < 0 ? -pos[1] : pos[1];
+		w = ((57 << 4) * dy + x * (dy - dx)) >> 12;
+		h = ((70 << 4) * dy + y * (dy - dx)) >> 12;
+		x = R_CX + (pos[0] * dx >> 12);
+		y = R_CY - (pos[1] * dx >> 12);
+		if (C_BoxHidden (x - w, y - h, x + w, y + h))
+			return 1;
+	}
+	return 0;
+}
+
 static void M_DrawEnt (int part)
 {
 	rent_t		*r = &m_ents[part];
@@ -712,22 +724,6 @@ static void M_DrawEnt (int part)
 	pos[0] = (dx * r_right[0] + dy * r_right[1] + dz * r_right[2]) >> 12;
 	pos[1] = (dx * r_up[0] + dy * r_up[1] + dz * r_up[2]) >> 12;
 	pos[2] = (dx * r_fwd[0] + dy * r_fwd[1] + dz * r_fwd[2]) >> 12;
-	/* behind something? The box M_AddEnts gives it, a bit wider: whichever way he looks */
-	if (pos[2] > 80 << 4)
-	{
-		int	w, h, x, y;
-
-		dx = (R_CX << 12) / pos[2];
-		dy = (R_CX << 12) / (pos[2] - (57 << 4));		/* its near side is bigger */
-		x = pos[0] < 0 ? -pos[0] : pos[0];
-		y = pos[1] < 0 ? -pos[1] : pos[1];
-		w = ((57 << 4) * dy + x * (dy - dx)) >> 12;
-		h = ((70 << 4) * dy + y * (dy - dx)) >> 12;
-		x = R_CX + (pos[0] * dx >> 12);
-		y = R_CY - (pos[1] * dx >> 12);
-		if (C_BoxHidden (x - w, y - h, x + w, y + h))
-			return;
-	}
 	if (m->h->flags & MF_SPRITE)
 	{
 		M_DrawSprite (m, r, pos);

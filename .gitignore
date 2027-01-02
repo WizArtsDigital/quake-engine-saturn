@@ -4,6 +4,7 @@
 # Made from the game data by tools/satmap
 *.SAT
 *.DAT
+*.LOD
 *.bmp
 # Build output
 *.o

@@ -39,15 +39,26 @@ static int r_quot;
 #define	T_CLASSES	7			/* image sizes 128, 256 ... 8192 bytes */
 #define	T_SLOTS		(T_PAGES * 64)
 #define	T_NONE		0xffff
+/* The colors are in the second group of 256. In the 704 pixel modes the VDP1 keeps only the low
+   byte and the VDP2 adds the group; in the 352 pixel mode the group must be in the color itself. */
+#if defined(__sh__)
+#define	SAT_LUTBANK	0x01000100
+#else
+#define	SAT_LUTBANK	0
+#endif
+
 #define	T_SAFE		4			/* pictures the VDP1 may still be drawing from an image */
 
 #define	R_NEARSPLIT	(200 << 4)		/* closer than this, long pieces are split */
 #define	R_LIMIT		1000			/* the VDP1's coordinates stop at 1023 */
 
-typedef struct { unsigned short v[4], image; byte light, pad; } tquad_t;
+typedef struct { unsigned short v[4], image, table; } tquad_t;	/* table: in the file light, 0; then the color table, address / 8 */
+#define	T_LIGHT(q)	((((q)->table - (T_LUTBASE >> 3)) >> 2) & 15)
+#define	T_TEX(q)	(((q)->table - (T_LUTBASE >> 3)) >> 6)
 typedef struct { unsigned short tex, eu, ev; short st[4][2]; unsigned short pad; } timage_t;
 typedef struct { unsigned int pix; byte lw, lh; unsigned short avg; } ttex_t;
 
+extern void	sat_piece (short *xy, int image, int size, int table, int order);
 static int		t_ready;
 static int		t_numimages;
 static unsigned int	*t_faces;
@@ -60,6 +71,10 @@ static unsigned short	*t_where[2];		/* image -> slot; [1]: the version cut in 4 
 static unsigned short	t_slotimage[T_SLOTS];
 static byte		t_slotkind[T_SLOTS];	/* version << 7 | detail level */
 static unsigned short	t_slotused[T_SLOTS];
+static unsigned short	t_slotsize[T_SLOTS];	/* as the VDP1 wants it: width << 5 | height */
+#define	T_FASTIMAGES	4900
+static unsigned short	t_wherebuf[T_FASTIMAGES * 2];
+#define	T_ADDR(slot)	((T_BASE + (((slot) >> 6) << T_PAGEBITS) + (((slot) & 63) << (7 + t_pageclass[(slot) >> 6]))) >> 3)
 static signed char	t_pageclass[T_PAGES];
 static unsigned short	t_hand[T_CLASSES];
 static int		t_nextpage;
@@ -142,15 +157,19 @@ static void T_NewMap (char *mapname)
 	t_pix = pix ? pix : f + head[11];
 #if !defined(__sh__)
 	for (i = 0; i < head[1]; i++) t_faces[i] = BigLong (t_faces[i]);
-	for (i = 0; i < head[2]; i++) T_Swap2 (&t_quads[i], 10);
+	for (i = 0; i < head[2]; i++) T_Swap2 (&t_quads[i], 12);
 	T_Swap2 (t_images, head[3] * sizeof(timage_t));
 	for (i = 0; i < head[4]; i++) { t_texs[i].pix = BigLong (t_texs[i].pix); T_Swap2 (&t_texs[i].avg, 2); }
 #endif
+	for (i = 0; i < head[2]; i++)
+		t_quads[i].table = (T_LUTBASE + (t_images[t_quads[i].image].tex << 9) + ((t_quads[i].table >> 8) << 5)) >> 3;
+	t_faces = CACHED (t_faces);
+	t_quads = CACHED (t_quads);
 	n = head[4] * 512 / 4;
 	for (i = 0; i < n; i++)
-		((volatile unsigned int *)(sat_vram + T_LUTBASE))[i] = ((unsigned int *)(f + head[10]))[i];
+		((volatile unsigned int *)(sat_vram + T_LUTBASE))[i] = ((unsigned int *)(f + head[10]))[i] | SAT_LUTBANK;
 
-	t_where[0] = Hunk_AllocName (t_numimages * 4, "sattex");
+	t_where[0] = t_numimages <= T_FASTIMAGES ? t_wherebuf : Hunk_AllocName (t_numimages * 4, "sattex");
 	t_where[1] = t_where[0] + t_numimages;
 	memset (t_where[0], 0xff, t_numimages * 4);
 	memset (t_slotimage, 0xff, sizeof(t_slotimage));
@@ -383,8 +402,27 @@ static void T_Size (timage_t *im, int level, int cut)
 	t_w = w; t_h = h;
 }
 
-/* Where an image is in the VDP1's memory (address / 8), cut now if need be. -1: not this time. */
-static int T_Get (int image, int level, int cut)
+/* The place an image has in the VDP1's memory, cut now if need be. -1: not this time. */
+static int T_Find (int image, int level, int cut);
+
+static __inline__ int T_Get (int image, int level, int cut)
+{
+	int	slot = t_where[cut][image], have;
+
+	if (slot != T_NONE)
+	{
+		have = t_slotkind[slot] & 127;
+		/* one step too fine is kept: no flip-flop when walking back and forth */
+		if (have == level || have == level - 1 || t_spent >= t_budget)
+		{
+			t_slotused[slot] = r_framestamp;
+			return slot;
+		}
+	}
+	return T_Find (image, level, cut);
+}
+
+static int T_Find (int image, int level, int cut)
 {
 	timage_t	*im = &t_images[image];
 	int		slot, have, cls, bytes;
@@ -455,190 +493,338 @@ static int T_Get (int image, int level, int cut)
 	t_spent += t_w * t_h + T_COST;
 	t_slotimage[slot] = image;
 	t_slotkind[slot] = cut << 7 | level;
+	t_slotsize[slot] = t_w << 5 | t_h;
 	t_where[cut][image] = slot;
 found:
-	T_Size (im, t_slotkind[slot] & 127, cut);
 	t_slotused[slot] = r_framestamp;
-	return (T_BASE + ((slot >> 6) << T_PAGEBITS) + ((slot & 63) << (7 + t_pageclass[slot >> 6]))) >> 3;
+	return slot;
 }
 
-/* Work out one world vertex for this frame: camera space, edge codes, screen position. */
-static void R_CacheVertex (int vi)
+/* (a * b) >> 16 */
+#if defined(__sh__)
+static __inline__ int R_Mul16 (int a, int b)
 {
-	rvert_t	*v, *c;
-	int	dx, dy, dz, x, y, z, code, k;
+	int	hi, lo;
 
-	v = &r_verts[vi];
-	c = &r_vcam[vi];
-	dx = v->x - r_cam.x;
-	dy = v->y - r_cam.y;
-	dz = v->z - r_cam.z;
-	x = (dx * r_right[0] + dy * r_right[1] + dz * r_right[2]) >> 12;
-	y = (dx * r_up[0] + dy * r_up[1] + dz * r_up[2]) >> 12;
-	z = (dx * r_fwd[0] + dy * r_fwd[1] + dz * r_fwd[2]) >> 12;
-	c->x = x; c->y = y; c->z = z;
+	__asm__ ("dmuls.l %2,%3\n\tsts mach,%0\n\tsts macl,%1\n\txtrct %0,%1" : "=&r" (hi), "=&r" (lo) : "r" (a), "r" (b) : "mach", "macl");
+	return lo;
+}
+/* (v . m) >> 16 for 3 numbers each; both move on to the next 3 */
+/* ((v . m) + off) >> 13 for a vertex (shorts, 13.3) and a row of r_vmat; m and off move on */
+#define	R_VDOT(out,v,m,off) do { int hi_; __asm__ ("lds.l @%4+,mach\n\tlds.l @%4+,macl\n\tmac.w @%2+,@%3+\n\tmac.w @%2+,@%3+\n\tmac.w @%2+,@%3+\n\t" \
+	"add #-6,%2\n\tsts mach,%0\n\tsts macl,%1\n\tshll %1\n\trotcl %0\n\tshll %1\n\trotcl %0\n\tshll %1\n\trotcl %0\n\txtrct %0,%1" \
+	: "=&r" (hi_), "=&r" (out), "+r" (v), "+r" (m), "+r" (off) : : "mach", "macl", "t", "memory"); } while (0)
+#define	R_DOT(out,v,m) do { int hi_; __asm__ ("clrmac\n\tmac.l @%2+,@%3+\n\tmac.l @%2+,@%3+\n\tmac.l @%2+,@%3+\n\tsts mach,%0\n\tsts macl,%1\n\txtrct %0,%1" \
+	: "=&r" (hi_), "=&r" (out), "+r" (v), "+r" (m) : : "mach", "macl", "memory"); } while (0)
+#else
+static int R_Mul16 (int a, int b) { return (int)(((fixed64_t)a * b) >> 16); }
+#define	R_VDOT(out,v,m,off) do { out = (int)((((fixed64_t)v[0] * m[0] + v[1] * m[1] + v[2] * m[2]) + *(fixed64_t *)off) >> 13); m += 3; off += 2; } while (0)
+#define	R_DOT(out,v,m) do { out = (int)(((fixed64_t)v[0] * m[0] + (fixed64_t)v[1] * m[1] + (fixed64_t)v[2] * m[2]) >> 16); v += 3; m += 3; } while (0)
+#endif
 
-	code = 0;
-	if (z < R_NEAR) code |= 1;
-	if (z + x < 0) code |= 2;
-	if (z - x < 0) code |= 4;
-	k = z * R_HALFH;
-	dy = y * R_CX;
-	if (k - dy < 0) code |= 8;
-	if (k + dy < 0) code |= 16;
-	r_vcode[vi] = (byte)code;
+/* Work out one world vertex for this picture: camera space, edge codes, screen position. */
+static fixed64_t	s_off[3] __attribute__((aligned(16)));	/* the camera in camera space, for each row of r_vmat */
 
-	if (!(code & 1))
+/* Work from here; for a moving part: the camera as seen from it. */
+static void S_SetCam (rvert_t *c)
+{
+	int	i;
+
+	for (i = 0; i < 3; i++)
+		s_off[i] = -((fixed64_t)c->x * r_vmat[i * 3] + (fixed64_t)c->y * r_vmat[i * 3 + 1] + (fixed64_t)c->z * r_vmat[i * 3 + 2]) >> 1;
+}
+
+/* One vertex in camera space only. */
+static void R_VertexPos (int vi, rvert_t *out)
+{
+	short	*p = r_vpos + vi * 3, *m = r_vmat;
+	int	*off = (int *)s_off, x, y, z;
+
+	R_VDOT (z, p, m, off);
+	R_VDOT (x, p, m, off);
+	R_VDOT (y, p, m, off);
+	out->x = x; out->y = y; out->z = z;
+}
+
+static rv_t *R_CacheVertex (int vi)
+{
+	rv_t	*c;
+	short	*p = r_vpos + vi * 3, *m = r_vmat;
+	int	*off = (int *)s_off, x, y, z, code, k, sx, sy, n;
+
+	n = r_vcount;
+	if (n == R_MAXCACHE)
 	{
-		/* in front of the camera: project now. One divide, two multiplies. */
-		R_DIVSTART (R_CX << 16, z);
-		k = R_DIVEND ();
-		dx = R_CX + (int)(((fixed64_t)x * k) >> 16);
-		dy = R_CY - (int)(((fixed64_t)y * k) >> 16);
-		if (dx < -R_LIMIT || dx > R_LIMIT || dy < -R_LIMIT || dy > R_LIMIT)
-			r_vcode[vi] = (byte)(code | 32);
-		r_vscr[vi*2] = (short)dx;
-		r_vscr[vi*2+1] = (short)dy;
+		/* full: the last 8 take turns (a piece needs 4 at a time) */
+		r_vspare = (r_vspare + 1) & 7;
+		n = R_MAXCACHE - 8 + r_vspare;
 	}
-	r_vstamp[vi] = r_vertstamp;
+	else
+		r_vcount = n + 1;
+	c = &r_vc[n];
+	r_vmap[vi] = n;
+	c->key = vi | r_curpart;
+
+	R_VDOT (z, p, m, off);
+	c->z = z;
+	if (z >= R_NEAR)
+	{
+		R_DIVSTART (R_CX << 16, z);	/* the divider works by itself meanwhile */
+	}
+	R_VDOT (x, p, m, off);
+	R_VDOT (y, p, m, off);
+
+	if (z >= R_NEAR)
+	{
+		/* in front of the camera: one divide, two multiplies */
+		k = R_DIVEND ();
+		sx = R_CX + R_Mul16 (x, k);
+		sy = R_CY - R_Mul16 (y, k);
+		code = 0;
+		if (sx < 0) code = 2;
+		if (sx > R_WIDTH) code |= 4;
+		if (sy < 0) code |= 8;
+		if (sy > R_HEIGHT) code |= 16;
+		if (code && (sx < -R_LIMIT || sx > R_LIMIT || sy < -R_LIMIT || sy > R_LIMIT))
+		{
+			code |= 32;
+			if (sx < -8000 || sx > 8000 || sy < -8000 || sy > 8000)
+				code |= 64;		/* too far out to look at its edges */
+		}
+		c->sx = (short)sx;
+		c->sy = (short)sy;
+	}
+	else
+	{
+		code = 1;
+		if (z + x < 0) code |= 2;
+		if (z - x < 0) code |= 4;
+		k = z * R_HALFH;
+		y *= R_CX;
+		if (k - y < 0) code |= 8;
+		if (k + y < 0) code |= 16;
+	}
+	c->code = code;
+	return c;
+}
+
+static __inline__ rv_t *R_Vertex (int vi)
+{
+	int	n = r_vmap[vi];
+
+	if (n < r_vcount && r_vc[n].key == (vi | r_curpart))
+		return &r_vc[n];
+	return R_CacheVertex (vi);
 }
 
 static void T_Flat (short *xy, tquad_t *q)
 {
 	int	c;
 
-	c = r_colormap[(q->light << 10) + t_texs[t_images[q->image].tex].avg];
+	c = r_colormap[(T_LIGHT (q) << 10) + t_texs[T_TEX (q)].avg];
 	sat_flat (xy, c ? c : r_black, r_numquads++);
 }
 
 /*
-What is hidden: the picture as 32 x 30 cells of 22 x 16 points, one bit each,
-one word per row. Everything comes nearest first, so a cell that one solid
-piece covers completely is finished: whatever comes later and lies only in
-finished cells can not be seen, and is not drawn.
+What is hidden (second CPU): looked at on 60 lines, one for every 8 points (4 lines of the real
+picture). Each has the stretches that solid pieces cover, from left to right, joined where they
+touch. Everything comes nearest first, so a piece that lies only in such stretches can not be
+seen, and is not drawn.
 */
-#define	C_ROWS		30
-#define	C_COL(x)	(((x) * 2979) >> 16)		/* x / 22, for 0 .. 703 */
-static unsigned int	c_done[C_ROWS];
-static unsigned int	c_from[34], c_upto[33];		/* columns n .. 31, columns 0 .. n - 1 (this CPU shifts one step at a time) */
+#define	C_LINES		60
+#define	C_SPANS		7
+#define	C_UP(y)		(((y) + 3) >> 3)	/* the first line at or below y; line n is at 8 n + 4 */
+#define	C_DOWN(y)	(((y) - 4) >> 3)	/* the last line at or above y */
+#define	C_END		0x7fff			/* after the last stretch: one that starts and ends out of reach */
+typedef struct { short x[C_SPANS * 2 + 2]; } crow_t;		/* first, last + 1, first, ... */
+static crow_t		c_row[C_LINES] __attribute__((aligned(16)));
 static int		r_numlast;		/* pieces in the picture before */
-static int		c_on;			/* only when the VDP1 has a lot to draw: looking takes 2 ms */
 int			r_stat_hidden;
 
 static void C_Clear (void)
 {
 	int	i;
 
-	if (!c_from[0])
-		for (i = 0; i <= 32; i++)
-		{
-			c_from[i] = i < 32 ? 0xffffffffu << i : 0;
-			c_upto[i] = ~c_from[i];
-		}
-	for (i = 0; i < C_ROWS; i++)
-		c_done[i] = 0;
-	c_on = r_numlast > 600;
+	for (i = 0; i < C_LINES; i++)
+		*(int *)c_row[i].x = C_END << 16 | C_END;
 	r_stat_hidden = 0;
 }
 
-/* Is everything between these screen edges finished? */
+/* Is the line covered from a to b? */
+static __inline__ int C_Covered (crow_t *r, int a, int b)
+{
+	short	*x = r->x;
+
+	while (x[1] < b)
+		x += 2;
+	return x[0] <= a;
+}
+
+/* Note that a to b is covered from now on. x: the first stretch that does not end before a. */
+#if defined(__sh__)
+__attribute__((optimize("no-tree-loop-distribute-patterns")))	/* no call for the few words it moves */
+#endif
+static void C_Cover (crow_t *r, short *x, int a, int b)
+{
+	short	*k;
+
+	if (x[0] > b)
+	{
+		/* a new one */
+		for (k = x; *k != C_END; k += 2)
+			;
+		if (k == r->x + C_SPANS * 2)
+			return;			/* no room: it just hides nothing */
+		for (; k >= x; k -= 2)
+			((int *)k)[1] = ((int *)k)[0];
+		x[0] = a;
+		x[1] = b;
+		return;
+	}
+	/* it grows, and may take in those behind it */
+	if (x[0] < a) a = x[0];
+	for (k = x; k[2] <= b; k += 2)
+		;
+	if (k[1] > b) b = k[1];
+	x[0] = a;
+	x[1] = b;
+	if (k > x)
+		do
+		{
+			k += 2;
+			x += 2;
+			((int *)x)[0] = ((int *)k)[0];
+		}
+		while (*k != C_END);
+}
+
+/* Is everything between these screen edges hidden? */
 static int C_BoxHidden (int x0, int y0, int x1, int y1)
 {
-	unsigned int	mask, *row, *end;
+	int	i, n;
 
-	if (!c_on)
-		return 0;
 	if (x0 < 0) x0 = 0;
-	if (y0 < 0) y0 = 0;
 	if (x1 > R_WIDTH - 1) x1 = R_WIDTH - 1;
-	if (y1 > R_HEIGHT - 1) y1 = R_HEIGHT - 1;
-	if (x0 > x1 || y0 > y1)
+	if (x0 > x1 || y1 < 0 || y0 > R_HEIGHT - 1)
 		return 1;				/* not on the screen */
-	mask = c_from[C_COL (x0)] & c_upto[C_COL (x1) + 1];
-	row = c_done + (y0 >> 4);
-	end = c_done + (y1 >> 4);
-	do
-	{
-		if (mask & ~*row)
+	i = C_DOWN (y0);				/* the lines around it too */
+	n = C_UP (y1);
+	if (i < 0) i = 0;
+	if (n > C_LINES - 1) n = C_LINES - 1;
+	for (; i <= n; i++)
+		if (!C_Covered (&c_row[i], x0, x1 + 1))
 			return 0;
-	} while (++row <= end);
 	r_stat_hidden++;
 	return 1;
 }
 
 /*
-The same for a piece. If it can be seen, and is big (a small one hides next to
-nothing) and solid: note what it covers.
+The same for a piece. If it can be seen: note what it covers. Its left and right side are
+followed down from its top corner, line by line; no corner may be far outside the screen.
 */
-static int C_Hidden (short *xy, int solid)
+static int C_Hidden (short *xy)
 {
-	static int	lo[C_ROWS + 1], hi[C_ROWS + 1];
-	int		x0, y0, x1, y1, i, k, r0, r1, ax, ay, bx, by, step, x, a, b;
+	int	t, o, i, j, k, n, r1, ni, nj, xi, xj, si, sj, a, b, yt, yb, y, seen;
+	crow_t	*r;
+	short	*x;
 
-	if (!c_on)
-		return 0;
-	x0 = x1 = xy[0]; y0 = y1 = xy[1];
-	for (i = 2; i < 8; i += 2)
+	t = o = 0;
+	yt = yb = xy[1];
+	for (i = 1; i < 4; i++)
 	{
-		x = xy[i];
-		if (x < x0) x0 = x; else if (x > x1) x1 = x;
-		x = xy[i + 1];
-		if (x < y0) y0 = x; else if (x > y1) y1 = x;
+		y = xy[i * 2 + 1];
+		if (y < yt) { yt = y; t = i; }
+		else if (y > yb) { yb = y; o = i; }
 	}
-	if (C_BoxHidden (x0, y0, x1, y1))
-		return 1;
-	if (!solid || x1 - x0 < 120 || y1 - y0 < 80)
-		return 0;
-	r0 = y0 <= 0 ? 0 : (y0 + 15) >> 4;
-	r1 = y1 >= R_HEIGHT ? C_ROWS : y1 >> 4;		/* full rows are r0 .. r1 - 1 */
-	if (r0 >= r1)
-		return 0;
-	for (i = r0; i <= r1; i++)
+	k = C_UP (yt);
+	r1 = C_DOWN (yb);
+	if (k < 0) k = 0;
+	if (r1 > C_LINES - 1) r1 = C_LINES - 1;
+	if (k >= r1)
 	{
-		lo[i] = 32767;
-		hi[i] = -32767;
-	}
-	/* where the four edges cross the lines between the rows */
-	for (i = 0; i < 4; i++)
-	{
-		ax = xy[i * 2]; ay = xy[i * 2 + 1];
-		k = ((i + 1) & 3) * 2;
-		bx = xy[k]; by = xy[k + 1];
-		if (ay > by) { x = ax; ax = bx; bx = x; x = ay; ay = by; by = x; }
-		if (ay == by)
-			continue;
-		k = ay <= 0 ? 0 : (ay + 15) >> 4;
-		if (k < r0) k = r0;
-		if ((k << 4) > by || k > r1)
-			continue;
-		if (ax == bx)
+		int	x0 = xy[0], x1 = xy[0];
+
+		for (i = 2; i < 8; i += 2)
 		{
-			x = ax << 16;
-			step = 0;
+			a = xy[i];
+			if (a < x0) x0 = a; else if (a > x1) x1 = a;
 		}
-		else
-		{
-			step = ((bx - ax) << 16) / (by - ay);
-			x = (ax << 16) + ((k << 4) - ay) * step;
-			step <<= 4;
-		}
-		for (; k <= r1 && (k << 4) <= by; k++, x += step)
-		{
-			a = x >> 16;
-			if (a < lo[k]) lo[k] = a;
-			if (a > hi[k]) hi[k] = a;
-		}
+		return C_BoxHidden (x0, yt, x1, yb);	/* too low to look at its shape */
 	}
-	for (i = r0; i < r1; i++)
+
+	i = j = t;
+	ni = nj = k - 1;
+	xi = xj = si = sj = seen = 0;
+	r = &c_row[k];
+	while (k <= r1)
 	{
-		a = (lo[i] > lo[i + 1] ? lo[i] : lo[i + 1]) + 2;	/* a little to be safe */
-		b = (hi[i] < hi[i + 1] ? hi[i] : hi[i + 1]) - 1;
-		a = a <= 2 ? 0 : a > R_WIDTH - 1 ? 32 : C_COL (a + 21);
-		b = b >= R_WIDTH - 2 ? 31 : b < 0 ? -1 : C_COL (b) - 1;
-		if (a <= b)
-			c_done[i] |= c_from[a] & c_upto[b + 1];
+		/* the next edge on either side, when the last one has ended */
+		while (ni < k)
+		{
+			int	ax, ay;
+
+			if (i == o)
+				return 0;		/* not a proper shape */
+			ax = xy[i * 2]; ay = xy[i * 2 + 1];
+			i = (i + 1) & 3;
+			y = xy[i * 2 + 1];
+			ni = y > ay ? C_DOWN (y) : k - 1;
+			if (ni >= k)
+			{
+				R_DIVSTART ((xy[i * 2] - ax) << 16, y - ay);
+				xi = ax << 16;
+				ax = (k << 3) + 4 - ay;
+				si = R_DIVEND ();
+				xi += ax * si;
+				si <<= 3;
+			}
+		}
+		while (nj < k)
+		{
+			int	ax, ay;
+
+			if (j == o)
+				return 0;
+			ax = xy[j * 2]; ay = xy[j * 2 + 1];
+			j = (j - 1) & 3;
+			y = xy[j * 2 + 1];
+			nj = y > ay ? C_DOWN (y) : k - 1;
+			if (nj >= k)
+			{
+				R_DIVSTART ((xy[j * 2] - ax) << 16, y - ay);
+				xj = ax << 16;
+				ax = (k << 3) + 4 - ay;
+				sj = R_DIVEND ();
+				xj += ax * sj;
+				sj <<= 3;
+			}
+		}
+		n = ni < nj ? ni : nj;
+		if (n > r1) n = r1;
+		n -= k - 1;
+		k += n;
+		for (; n > 0; n--, r++)
+		{
+			a = xi >> 16; xi += si;
+			b = xj >> 16; xj += sj;
+			if (a > b) { y = a; a = b; b = y; }
+			b++;
+			if (a < 0) a = 0;
+			if (b > R_WIDTH) b = R_WIDTH;
+			if (a >= b)
+				continue;
+			for (x = r->x; x[1] < a; x += 2)
+				;
+			if (x[0] <= a && x[1] >= b)
+				continue;
+			seen = 1;
+			C_Cover (r, x, a, b);
+		}
 	}
-	return 0;
+	if (seen)
+		return 0;
+	r_stat_hidden++;
+	return 1;
 }
 
 /* May the pieces i .. i + rows - 1 of column j be drawn as one? */
@@ -665,23 +851,65 @@ static int T_Joined (rvert_t g[5][5], int sx[5][5], int sy[5][5], byte code[5][5
 	return 1;
 }
 
-/* Draw a piece near the camera as 4 x 4 smaller ones. */
-static void T_DrawSplit (tquad_t *q, int zmin)
+/*
+The two CPUs share the work of a picture. The second one (S_ functions) does the geometry: it
+turns the map, nearest first, into a row of records, one for each piece that may be on the screen.
+Then the records are looked through in the same order for pieces that are hidden. Whichever CPU
+has time first starts with that; when the second one is done with the geometry it takes over. The
+first one follows behind, finds the images and writes the VDP1's commands. Neither sees what the
+other has in its cache, so: a record is only read after the count, which both look up in the
+memory itself, says it is complete, and each CPU empties its cache before it starts.
+*/
+#define	S_MAXRECS	1600
+#define	S_SPLIT		1		/* near: to be cut in 4 x 4. The next two records hold its corners */
+#define	S_SOLID		2
+#define	S_ENT		4		/* not a piece: the turn of a monster, item ... (image: which) */
+#define	S_GONE		8		/* hidden */
+#define	S_NOTEST	16		/* too far out to look at its edges */
+typedef struct
+{
+	short		xy[8];
+	unsigned short	image, table;
+	byte		flags, level, pad[6];
+	tquad_t		*q;
+} srec_t;
+static srec_t	s_recs[S_MAXRECS] __attribute__((aligned(16)));
+static int	s_num;			/* second CPU only */
+static int	s_count, s_checked, s_done;		/* only through S_MEM, like the next three */
+static int	s_wants, s_mine;	/* the second, the first CPU is ready to look for hidden pieces */
+static int	s_from;			/* -1, or the record from where on the second CPU does it */
+static int	s_busy;			/* first CPU: a picture is being worked on */
+#if defined(__sh__)
+#define	S_MEM(x)	(*(volatile int *)((unsigned int)&(x) | 0x20000000))
+#define	S_PAUSE()	do { int n_; for (n_ = 0; n_ < 20; n_++) __asm__ volatile ("nop"); } while (0)	/* leaves the memory to the other one */
+#else
+#define	S_MEM(x)	(x)
+#define	S_PAUSE()
+#endif
+
+/* Draw a piece near the camera as 4 x 4 smaller ones (first CPU). */
+static void T_Split (srec_t *r)
 {
 	static rvert_t	g[5][5];
 	static int	sx[5][5], sy[5][5];
 	static byte	code[5][5];
 	static const byte ci[4] = {0, 0, 1, 1}, cj[4] = {0, 1, 1, 0};
-	rvert_t		*a, *b, *c, *d, *v, *n;
-	int		i, j, k, m, addr, table, z, x, y, o, all, any, t, sw, sh, rows, solid;
+	tquad_t		*q = r->q;
 	short		xy[8] __attribute__((aligned(4)));
+	rvert_t		*a, *b, *c, *d;
+	rvert_t		*v, *n;
+	int		i, j, k, m, z, x, y, o, all, t, addr, w, h, rows;
 	rvert_t		cv;
 
-	a = &r_vcam[q->v[0]]; b = &r_vcam[q->v[1]]; c = &r_vcam[q->v[2]]; d = &r_vcam[q->v[3]];
+	a = (rvert_t *)(r + 1); b = a + 1; c = a + 2; d = a + 3;
 	addr = T_Get (q->image, t_images[q->image].eu > 128 || t_images[q->image].ev > 128, 1);
-	sw = t_w >> 2; sh = t_h >> 2;
-	table = (T_LUTBASE + (t_images[q->image].tex << 9) + (q->light << 5)) >> 3;
-	r_stat_split++;
+	w = h = 0;
+	if (addr >= 0)
+	{
+		h = t_slotsize[addr] & 255;
+		w = (t_slotsize[addr] >> 8) << 1;		/* a quarter */
+		addr = T_ADDR (addr);
+	}
 
 	for (i = 0; i < 5; i++)
 	{
@@ -707,8 +935,8 @@ static void T_DrawSplit (tquad_t *q, int zmin)
 			if (!(o & 1))
 			{
 				k = R_DIVEND ();
-				sx[i][j] = R_CX + (int)(((fixed64_t)x * k) >> 16);
-				sy[i][j] = R_CY - (int)(((fixed64_t)y * k) >> 16);
+				sx[i][j] = R_CX + R_Mul16 (x, k);
+				sy[i][j] = R_CY - R_Mul16 (y, k);
 			}
 		}
 	}
@@ -724,22 +952,20 @@ static void T_DrawSplit (tquad_t *q, int zmin)
 			for (rows = i == 0 ? 4 : i == 2 ? 2 : 1; rows > 1; rows >>= 1)
 				if (T_Joined (g, sx, sy, code, i, j, rows))
 					break;
-			all = 31; any = 0;
+			all = 31;
 			for (k = 0; k < 4; k++)
 			{
 				o = code[i + ci[k] * rows][j + cj[k]];
-				all &= o; any |= o;
+				all &= o;
 			}
 			if (all || r_numquads >= R_MAXQUADS)
 				continue;
-			solid = 1;
 			for (k = 0; k < 4; k++)
 			{
 				int	ii = i + ci[k] * rows, jj = j + cj[k];
 
 				if (code[ii][jj] & 1)
 				{
-					solid = 0;
 					/* behind the camera: slide along an edge to a corner that is not */
 					v = &g[ii][jj];
 					m = (k + 1) & 3; o = (k + 3) & 3;
@@ -763,7 +989,6 @@ static void T_DrawSplit (tquad_t *q, int zmin)
 				{
 					/* too far off the screen for the VDP1: pull it in along the line to the middle */
 					int dx = x - R_CX, dy = y - R_CY, ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
-					solid = 0;
 					if (ay > ax) ax = ay;
 					while (ax > 0x3fff) { ax >>= 1; dx >>= 1; dy >>= 1; }
 					x = R_CX + dx * 640 / ax;
@@ -772,52 +997,84 @@ static void T_DrawSplit (tquad_t *q, int zmin)
 				xy[k * 2] = x;
 				xy[k * 2 + 1] = y;
 			}
-			if (C_Hidden (xy, solid))
-				continue;
 			if (addr < 0)
 				T_Flat (xy, q);
 			else
-				sat_textured (xy, addr + ((j * sw * t_h + i * sh * sw) >> 4), sw, sh * rows, table, r_numquads++);
+				sat_piece (xy, addr + ((j * w * h + i * (h >> 2) * w) >> 4), w << 5 | (h >> 2) * rows, q->table, r_numquads++);
 		}
 }
 
-static void T_DrawFace (msurface_t *s)
+static void S_Faces (int face, int count, int want)
 {
-	unsigned int	f = t_faces[s - r_world->surfaces];
-	tquad_t		*q = t_quads + (f >> 8);
-	int		n, i, vi, all, any, zmin, zmax, z, level, addr;
-	short		xy[8] __attribute__((aligned(4)));
+	unsigned int	f;
+	tquad_t		*q;
+	unsigned short	*fv = r_fvis + face;
+	unsigned int	*faces = t_faces + face;
+	rv_t		*c[4];
+	srec_t		*r;
+	int		n, all, any, zmin, zmax, z;
+	short		*reach = (short *)t_reach[t_bias];
 
-	for (n = f & 255; n > 0 && r_numquads < R_MAXQUADS; n--, q++)
+    for (; count > 0; count--)
+    {
+	if (*fv++ != want)
 	{
-		all = 31; any = 0; zmin = 1 << 30; zmax = 0;
-		for (i = 0; i < 4; i++)
-		{
-			vi = q->v[i];
-			if (r_vstamp[vi] != r_vertstamp)
-				R_CacheVertex (vi);
-			all &= r_vcode[vi];
-			any |= r_vcode[vi];
-			z = r_vcam[vi].z;
-			if (z < zmin) zmin = z;
-			if (z > zmax) zmax = z;
-			((int *)xy)[i] = ((int *)r_vscr)[vi];
-		}
-		if (all)
+		faces++;
+		continue;
+	}
+	f = *faces++;
+	q = t_quads + (f >> 8);
+	for (n = f & 255; n > 0 && s_num < S_MAXRECS; n--, q++)
+	{
+		r = &s_recs[s_num];
+#define	T_CORNER(i)	c[i] = R_Vertex (q->v[i]); all &= c[i]->code; any |= c[i]->code; z = c[i]->z; \
+			if (z < zmin) zmin = z; if (z > zmax) zmax = z; ((int *)r->xy)[i] = *(int *)&c[i]->sx;
+		c[0] = R_Vertex (q->v[0]);
+		all = any = c[0]->code;
+		zmin = zmax = c[0]->z;
+		((int *)r->xy)[0] = *(int *)&c[0]->sx;
+		T_CORNER (1)
+		T_CORNER (2)
+		T_CORNER (3)
+		if (all & 31)
 			continue;
 		if ((any & 33) || (zmin < R_NEARSPLIT && zmax > zmin + (zmin >> 1)))
 		{
-			T_DrawSplit (q, zmin);
+			if (s_num + 3 > S_MAXRECS)
+				break;
+			r->flags = (any & 65) ? S_SPLIT | S_NOTEST : S_SPLIT;
+			r->q = q;
+			{
+				rvert_t	*v = (rvert_t *)(r + 1);
+
+				for (z = 0; z < 4; z++, v++)
+					R_VertexPos (q->v[z], v);
+			}
+			s_num += 3;
+			S_MEM (s_count) = s_num;
 			continue;
 		}
-		if (C_Hidden (xy, 1))
-			continue;
 		z = zmin >> 4;
-		level = z < t_reach[t_bias][0] ? 0 : z < t_reach[t_bias][1] ? 1 : z < t_reach[t_bias][2] ? 2 : 3;
-		addr = T_Get (q->image, level, 0);
-		if (addr < 0)
-			T_Flat (xy, q);
-		else
-			sat_textured (xy, addr, t_w, t_h, (T_LUTBASE + (t_images[q->image].tex << 9) + (q->light << 5)) >> 3, r_numquads++);
+		r->image = q->image;
+		r->table = q->table;
+		r->flags = S_SOLID;
+		r->level = z < reach[0] ? 0 : z < reach[1] ? 1 : z < reach[2] ? 2 : 3;
+		r->q = q;
+		S_MEM (s_count) = ++s_num;
 	}
+    }
+}
+
+/* The first CPU's half of a piece. */
+static __inline__ void T_DrawRec (srec_t *r)
+{
+	int	slot;
+
+	if (r_numquads >= R_MAXQUADS)
+		return;
+	slot = T_Get (r->image, r->level, 0);
+	if (slot < 0)
+		T_Flat (r->xy, r->q);
+	else
+		sat_piece (r->xy, T_ADDR (slot), t_slotsize[slot], r->table, r_numquads++);
 }

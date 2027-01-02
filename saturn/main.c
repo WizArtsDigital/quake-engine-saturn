@@ -24,6 +24,8 @@ New file, written for this port. GPL v2 or later, like the code it links to.
 */
 
 #include <jo/jo.h>
+#include "q/sat_cart.h"
+#include "q/sat_pack.h"
 
 /* id's engine, Quake side (q/sat_sys.c) */
 void                        QSat_Init(void *heap, int heapbytes);
@@ -34,13 +36,14 @@ extern int                  sat_spots[40][3];
 extern int                  sat_numspots;
 
 /* the player (q/sat_player.c) */
-void                        QSat_Input(int buttons);
-int                         QSat_View(int half, int *x, int *y, int *z, int *yaw, int *pitch);
+void                        QSat_Input(int buttons, int ticks);
+int                         QSat_View(int part, int *x, int *y, int *z, int *yaw, int *pitch);
 void                        QSat_PlayerInfo(char *map, int *skill, int *health, int *x, int *y, int *z);
 
 /* the renderer (q/sat_render.c) */
 void                        R_Sat_GetPalette(unsigned char *rgb768);
-int                         R_Sat_Frame(void);
+int                         R_Sat_Begin(void);
+int                         R_Sat_End(void);
 void                        R_Sat_SetView(int x, int y, int z, int yaw, int pitch);
 void                        R_Sat_Emit(void);
 void                        R_Sat_SetCamera(float x, float y, float z, float yaw, float pitch);
@@ -119,6 +122,7 @@ static void                 con_newline(void)
 
 void                        sat_print(char *text)
 {
+    static unsigned int     shown;
     bool                    scrolled;
 
     scrolled = false;
@@ -145,8 +149,11 @@ void                        sat_print(char *text)
     if (!con_visible)
         return;
     con_redraw();
-    if (scrolled)
-        jo_core_run_frame();    /* let the picture catch up while loading */
+    if (scrolled && jo_core_get_vblank_count() - shown >= 15)
+    {
+        jo_core_run_frame();    /* let the picture catch up while loading, 4 times a second */
+        shown = jo_core_get_vblank_count();
+    }
 }
 
 /* ---------------------------------------------------------------------
@@ -220,7 +227,7 @@ void                        sat_message(char *text, int center)
     msg_new = true;
 }
 
-static void                 show_messages(void)
+static void                 show_messages(int half)
 {
     int                     r;
 
@@ -230,11 +237,16 @@ static void                 show_messages(void)
     if (note_new)
         jo_print(2, MSG_NOTE, msg_note);
     msg_new = note_new = false;
-    if (msg_time > 0 && --msg_time == 0)
+    if (msg_time > 0 && (msg_time -= half) <= 0)
+    {
+        msg_time = 0;
         clear_message();
-    if (note_time && --note_time == 0)
+    }
+    if (note_time > 0 && (note_time -= half) <= 0)
         jo_print(2, MSG_NOTE, "                                        ");
 }
+
+extern volatile int         __jo_vdp1_no_clear;    /* see sat_second_cpu() */
 
 /* Called when the engine starts to load a map. */
 void                        sat_loading(char *map)
@@ -249,8 +261,25 @@ void                        sat_loading(char *map)
     loading_up = true;
     load_start = jo_core_get_vblank_count();
     jo_printf(17, 14, "LOADING %s", map);
+    sat_pack_map(map);
+    __jo_vdp1_no_clear = 0;
     for (i = 0; i < 3; ++i)
         jo_core_run_frame();        /* nothing drawn: a black picture, on both sides of the frame buffer */
+}
+
+/* An empty screen for a report about the cartridge, and a stop that leaves it there */
+static void                 report_clear(void)
+{
+    int                     r;
+
+    for (r = 1; r < 28; ++r)
+        jo_print(0, r, "                                        ");
+}
+
+static void                 report_halt(void)
+{
+    for (;;)
+        jo_core_run_frame();
 }
 
 void                        sat_halt(void)
@@ -281,6 +310,9 @@ static bool                 same_name(const char *a, const char *b)
 
 #define DISC_SECTOR         (2048)
 
+/* wrong sectors the drive gave and the reader threw away (jo_engine/fs.c, our change) */
+extern unsigned int         __jo_cd_wrong_sector_total;
+
 /* Jo has this in fs.c, but in none of its headers */
 bool                        __jo_fs_seek_sector(void *handle, const int sector);
 
@@ -307,14 +339,51 @@ static bool                 cd_select(const char *name)
     return (true);
 }
 
-int                         sat_cd_open(char *name)
+int                         disc_size(char *name)
 {
     if (!cd_select(name))
         return (-1);
     return (cd_file.size);
 }
 
-int                         sat_cd_read(char *name, int offset, void *dest, int count)
+/* What came from the disc must be in the cartridge now. If not, say so and stop: going on
+   only gives a picture of random dots, or a crash somewhere else. */
+static void                 cart_check(volatile unsigned char *at, const unsigned char *from, int bytes, const char *name)
+{
+    int                     i, bad = 0, first = 0, got = 0;
+
+    if (!(((unsigned int)at | (unsigned int)from) & 3))
+    {
+        for (i = bytes >> 2; i > 0; --i)
+            if (((volatile unsigned int *)at)[i - 1] != ((unsigned int *)from)[i - 1])
+                break;
+        if (!i && !(bytes & 3))
+            return;
+    }
+    for (i = 0; i < bytes; ++i)
+    {
+        int                 c = at[i];
+
+        if (c == from[i])
+            continue;
+        if (!bad++)
+        {
+            first = i;
+            got = c;
+        }
+    }
+    if (!bad)
+        return;
+    report_clear();
+    jo_print(0, 10, "THE RAM CARTRIDGE LOST DATA          ");
+    jo_printf(0, 12, "file %s, %d bad of %d bytes      ", name, bad, bytes);
+    jo_printf(0, 13, "at %x wrote %x read %x     ", (int)at + first, from[first], got);
+    jo_printf(0, 14, "second read %x     ", at[first]);
+    jo_print(0, 16, "Take a photo of this screen.         ");
+    report_halt();
+}
+
+int                         disc_read(char *name, int offset, void *dest, int count)
 {
     int                     got;
 
@@ -337,11 +406,14 @@ int                         sat_cd_read(char *name, int offset, void *dest, int 
             return (-1);
     }
     cd_pos = offset;
-    if (((unsigned int)dest & 0x0FF00000) == 0x00200000)
+    if (((unsigned int)dest & 0x0FF00000) == 0x00200000 ||
+        ((unsigned int)dest & 0x0FC00000) == ((unsigned int)CART_ADDRESS & 0x0FC00000))
     {
-        /* low RAM: the Saturn's DMA cannot reach it, so go through a buffer */
+        /* low RAM: the Saturn's DMA cannot reach it, so go through a buffer.
+           The RAM cartridge: the same, and each piece is checked once it is there */
         static unsigned int bounce[4096];
         int                 n, total = 0;
+        bool                cart = ((unsigned int)dest & 0x0FF00000) != 0x00200000;
 
         while (total < count)
         {
@@ -350,6 +422,8 @@ int                         sat_cd_read(char *name, int offset, void *dest, int 
             if (got <= 0)
                 break;
             jo_memcpy((char *)dest + total, bounce, (unsigned int)got);
+            if (cart)
+                cart_check((volatile unsigned char *)dest + total, (unsigned char *)bounce, got, name);
             total += got;
             cd_pos += got;
         }
@@ -425,6 +499,98 @@ static void                 dg_vblank(void)
 /* Jo's list of VDP1 commands (vdp1_command_pipeline.c; it is in none of its headers) */
 jo_vdp1_command             *__jo_vdp1_add_command(const jo_fixed z);
 
+/* ---------------------------------------------------------------------
+   The picture modes. The engine always works in 704 x 480 and the corners are scaled here.
+
+   480 lines are two fields of 240, and the VDP1 has to draw each one from nothing in 1/60 s:
+   what it has not reached by then is missing. A real Saturn needs several times that for a room
+   of Quake. With 240 lines a picture stays on the screen until the next one is finished,
+   however long that takes: nothing is ever missing.
+   --------------------------------------------------------------------- */
+typedef struct
+{
+    short                   width, height, xs, ys;
+    const char              *name;
+}                           picture_mode_t;
+
+static const picture_mode_t picture_modes[] =
+{
+    {704, 240, 0, 1, "704x240"},
+    {352, 240, 1, 1, "352x240"},
+    {704, 480, 0, 0, "704x480"}
+};
+#define PICTURE_MODES       ((int)(sizeof(picture_modes) / sizeof(picture_modes[0])))
+static int                  picture_mode, pic_xs, pic_ys;
+
+static void                 set_picture_mode(int mode)
+{
+    const picture_mode_t    *m = &picture_modes[mode];
+
+    picture_mode = mode;
+    jo_core_run_frame();
+    jo_core_set_framerate(1);
+    jo_core_set_screen_resolution(m->width, m->height);
+    jo_core_set_framerate(2);
+    pic_xs = m->xs;
+    pic_ys = m->ys;
+    /* the VDP1 cuts pieces off at the edges of the picture */
+    __jo_vdp1_set_window(0, 0, m->width - 1, m->height - 1, 32767, m->width / 2, m->height / 2);
+}
+
+static __jo_force_inline void put_corners(jo_vdp1_command *c, const short *xy)
+{
+    if (!pic_ys)
+    {
+        ((unsigned int *)&c->xa)[0] = ((unsigned int *)xy)[0];
+        ((unsigned int *)&c->xa)[1] = ((unsigned int *)xy)[1];
+        ((unsigned int *)&c->xa)[2] = ((unsigned int *)xy)[2];
+        ((unsigned int *)&c->xa)[3] = ((unsigned int *)xy)[3];
+        return;
+    }
+    c->xa = (short)(xy[0] >> pic_xs); c->ya = (short)(xy[1] >> 1);
+    c->xb = (short)(xy[2] >> pic_xs); c->yb = (short)(xy[3] >> 1);
+    c->xc = (short)(xy[4] >> pic_xs); c->yc = (short)(xy[5] >> 1);
+    c->xd = (short)(xy[6] >> pic_xs); c->yd = (short)(xy[7] >> 1);
+}
+
+/* How long the VDP1 really draws: from the VBLANK that gives it a new list (the jump at the start
+   of its memory changes) to its "finished" interrupt */
+static volatile unsigned int vd_start, vd_ms, vd_done, vd_fields, vd_cut, vd_at;
+static unsigned short       vd_link;
+void                        __jo_core_set_interrupt_handler(const unsigned int vector, void (*handler)(void));
+void                        __jo_core_enable_scu_interrupts(const unsigned int mask);
+void                        __jo_core_restore_scu_mask(void);
+
+static void                 vd_vblank(void)
+{
+    unsigned short          link = ((volatile unsigned short *)JO_VDP1_VRAM)[1];
+
+    ++vd_fields;
+    if (picture_modes[picture_mode].height == 480)
+    {
+        /* a new drawing every field: was the last one finished? */
+        if (!(JO_VDP1_EDSR & 2))
+        {
+            ++vd_cut;
+            vd_at = ((JO_VDP1_COPR << 3) & 0x7fff) >> 5;
+        }
+        vd_start = jo_get_ticks();
+    }
+    else if (link != vd_link)
+        vd_start = jo_get_ticks();
+    vd_link = link;
+}
+
+static void __attribute__((interrupt_handler)) vd_end(void)
+{
+    vd_ms = jo_get_ticks() - vd_start;
+    ++vd_done;
+    __jo_core_restore_scu_mask();
+}
+
+/* An image drawn smaller than it is: the VDP1 skips every second dot of it instead of reading them all */
+#define SHRINK_FAST         (1 << 12)
+
 /* A textured piece: 16 color image with a color table, written straight into Jo's list of VDP1 commands */
 void                        sat_textured(short *xy, int image, int w, int h, int table, int order)
 {
@@ -436,14 +602,17 @@ void                        sat_textured(short *xy, int image, int w, int h, int
     if (DIAG)
         dg_add(xy, w);
     c->ctrl = JO_VDP1_CMD_DISTORTED_SPRITE;
-    c->pmod = JO_VDP1_COLOR_MODE_16_LOOKUP | JO_VDP1_END_CODE_DISABLE | JO_VDP1_TRANSPARENT_PIXEL_DISABLE | JO_VDP1_WINDOW_IN;
+    c->pmod = JO_VDP1_COLOR_MODE_16_LOOKUP | JO_VDP1_END_CODE_DISABLE | JO_VDP1_TRANSPARENT_PIXEL_DISABLE | JO_VDP1_WINDOW_IN | SHRINK_FAST;
     c->colr = (unsigned short)table;
     c->srca = (unsigned short)image;
     c->size = (unsigned short)((w << 5) | h);
-    ((unsigned int *)&c->xa)[0] = ((unsigned int *)xy)[0];
-    ((unsigned int *)&c->xa)[1] = ((unsigned int *)xy)[1];
-    ((unsigned int *)&c->xa)[2] = ((unsigned int *)xy)[2];
-    ((unsigned int *)&c->xa)[3] = ((unsigned int *)xy)[3];
+    put_corners(c, xy);
+}
+
+/* The same with the size ready made: width << 5 | height */
+void                        sat_piece(short *xy, int image, int size, int table, int order)
+{
+    sat_textured(xy, image, size >> 5 & ~7, size & 255, table, order);
 }
 
 /* The same, but color 0 of the image is see-through (explosions, bubbles) */
@@ -461,10 +630,7 @@ void                        sat_seethrough(short *xy, int image, int w, int h, i
     c->colr = (unsigned short)table;
     c->srca = (unsigned short)image;
     c->size = (unsigned short)((w << 5) | h);
-    ((unsigned int *)&c->xa)[0] = ((unsigned int *)xy)[0];
-    ((unsigned int *)&c->xa)[1] = ((unsigned int *)xy)[1];
-    ((unsigned int *)&c->xa)[2] = ((unsigned int *)xy)[2];
-    ((unsigned int *)&c->xa)[3] = ((unsigned int *)xy)[3];
+    put_corners(c, xy);
 }
 
 /* A flat piece, cut off at the edges of the picture like the textured ones */
@@ -482,10 +648,7 @@ void                        sat_flat(short *xy, int color, int order)
     if (color == 254)
         color = 255;            /* white: 254 means shadow to the VDP2 */
     c->colr = (unsigned short)(screen_palette.id * 256 + color);
-    ((unsigned int *)&c->xa)[0] = ((unsigned int *)xy)[0];
-    ((unsigned int *)&c->xa)[1] = ((unsigned int *)xy)[1];
-    ((unsigned int *)&c->xa)[2] = ((unsigned int *)xy)[2];
-    ((unsigned int *)&c->xa)[3] = ((unsigned int *)xy)[3];
+    put_corners(c, xy);
 }
 
 unsigned int                sat_ticks(void)
@@ -583,13 +746,36 @@ void                        sat_cdtrack(int track, int loop)
     (void)loop;
 }
 
+/* brightness 0: id's own colors, untouched (the default). Each step up gives every color the same
+   15% more light, so the colors keep their tint and their balance, as if the lamp of the television
+   were turned up. Only a color that would go past the brightest possible gets less. */
+#define BRIGHTNESS_MAX      (8)
+static int                  brightness = 0;
+
+static void                 brighter(unsigned char *c)
+{
+    int                     i, more = 256 + brightness * 38, top = c[0] > c[1] ? c[0] : c[1];
+
+    if (c[2] > top)
+        top = c[2];
+    if (top * more > 255 * 256)
+        more = 255 * 256 / top;
+    for (i = 0; i < 3 && brightness; ++i)
+        c[i] = (unsigned char)(c[i] * more >> 8);
+}
+
 static void                 load_screen_palette(void)
 {
     static unsigned char    rgb[768];
+    static bool             made;
     int                     i;
 
     R_Sat_GetPalette(rgb);
-    jo_create_palette(&screen_palette);
+    for (i = 0; i < 768; i += 3)
+        brighter(rgb + i);
+    if (!made)
+        jo_create_palette(&screen_palette);
+    made = true;
     for (i = 1; i < 256; ++i)
         jo_palette_set_color_24_bits(&screen_palette, i, rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
     jo_core_set_screen_palette(screen_palette.id);
@@ -636,18 +822,47 @@ static int                  read_buttons(void)
 /* ---------------------------------------------------------------------
    The 4 MB RAM cartridge: the engine's whole heap lives there
    --------------------------------------------------------------------- */
-static bool                 cart_ready(void)
+/* A-bus timings to try, fastest first. The first one is Sega's (Technical Bulletin 47): three
+   waits, and the cartridge cannot ask for more. Some cartridges need the others. */
+static const unsigned int   cart_timing[] =
 {
-    volatile unsigned int   *first = (volatile unsigned int *)CART_ADDRESS;
-    volatile unsigned int   *last = (volatile unsigned int *)(CART_ADDRESS + CART_BYTES - 4);
+    0x23301FF0,     /* Sega's */
+    0x33301FF0,     /* the same, but the cartridge may ask the Saturn to wait */
+    0x38801FF0,     /* eight waits */
+    0x7FF01FF0      /* as slow as it goes */
+};
+#define CART_TIMINGS        ((int)(sizeof(cart_timing) / sizeof(cart_timing[0])))
 
-    JO_SCU_ASR0 = 0x23301FF0;
+static void                 cart_setup(unsigned int timing)
+{
+    JO_RAM_CARTRIDGE_ENABLE = 1;        /* first the cartridge, then the bus */
+    JO_SCU_ASR0 = timing;
     JO_SCU_AREF = 0x00000013;
-    JO_RAM_CARTRIDGE_ENABLE = 1;
+    (void)*(volatile unsigned int *)CART_ADDRESS;
+}
 
-    *first = 0x51554B45;    /* "QUKE" */
-    *last = 0x53415452;     /* "SATR" */
-    return (*first == 0x51554B45 && *last == 0x53415452);
+/* Finds a timing the cartridge works with. Returns its number (from 1), or 0. */
+static int                  cart_ready(void)
+{
+    satcart_t               t;
+    int                     i, row = 8, id = JO_RAM_CARTRIDGE_ID;
+
+    jo_printf(0, 3, "Testing the RAM cartridge (ID %x)...", id);
+    for (i = 0; i < CART_TIMINGS; ++i)
+    {
+        jo_printf(0, 5, "timing %d of %d   ", i + 1, CART_TIMINGS);
+        jo_core_run_frame();
+        cart_setup(cart_timing[i]);
+        SatCart_Test((volatile unsigned int *)CART_ADDRESS, CART_BYTES, &t);
+        if (!t.errors)
+        {
+            jo_printf(0, row, "timing %d: 4 MB OK                     ", i + 1);
+            return (i + 1);
+        }
+        jo_printf(0, row++, "timing %d: BAD, test %d, %d errors       ", i + 1, t.step, t.errors);
+        jo_printf(0, row++, " at %x wrote %x read %x     ", (int)t.at, (int)t.want, (int)t.got);
+    }
+    return (0);
 }
 
 /* ---------------------------------------------------------------------
@@ -733,9 +948,58 @@ static void                 tour_count_frame(int work, int fields)
     }
 }
 
+/* Each text color is color 1 of its own group of 16 */
+static void                 text_colors(void)
+{
+    static const unsigned char  rgb[7][3] =
+    {
+        {255, 255, 255}, {0, 0, 0}, {255, 0, 0}, {0, 255, 0}, {255, 255, 0}, {0, 0, 255}, {255, 0, 255}
+    };
+    jo_palette              text;
+    int                     i;
+
+    text.id = 0;
+    for (i = 0; i < 7; ++i)
+        jo_palette_set_color_24_bits(&text, i * 16 + 1, rgb[i][0], rgb[i][1], rgb[i][2]);
+}
+
+/* 1: the picture covers the whole screen, the VDP1 need not clear it first (jo_engine/vdp1_command_pipeline.c, our change) */
+
+/* The second CPU works on the picture (sat_render.c) while this one runs the game */
+typedef void                (*slave_job)(void *argument);
+void                        __jo_core_add_slave_job(const slave_job function, void *argument);
+
+void                        sat_second_cpu(void (*job)(void *))
+{
+    jo_cpu_cache_purge();       /* what the other one writes now must be read from the memory */
+    __jo_core_add_slave_job(job, JO_NULL);
+}
+
+/* The game moves in half steps of 1/30 s, by the clock: at a low picture rate several of them
+   for one picture, so the game itself never runs slower */
+static int                  game_ticks, game_half;
+
+static void                 run_game(int ticks)
+{
+    int                     n;
+
+    game_ticks += ticks;
+    for (n = 0; game_ticks >= 2 && n < 4; ++n)
+    {
+        game_ticks -= 2;
+        if (!game_half)
+            QSat_Frame();
+        else
+            QSat_FrameRest();
+        game_half = !game_half;
+    }
+    if (game_ticks >= 2)
+        game_ticks = 0;
+}
+
 void                        jo_main(void)
 {
-    int                     buttons, hold = 0, last_work = 33;
+    int                     buttons, hold = 0, last_work = 33, cart;
     bool                    tour_done = false, tour_wait = false;
     char                    map[64];
     int                     skill = 0, health = 0, px = 0, py = 0, pz = 0, yaw, pitch;
@@ -746,12 +1010,14 @@ void                        jo_main(void)
     unsigned int            vb, vb_mark = 0, vb_frame = 0;
     int                     fps10;
     bool                    start, start_was = false;
+    bool                    lr_was = false, ud_was = false;
     bool                    paused = false, x_was = false, let_go = false, show_numbers = true;
     unsigned int            pictures = 0;
     int                     photo_buttons = 0;
     bool                    demo_on = false;
     unsigned int            demo_from = 0, demo_time = 0;
-    int                     active;
+    int                     active = 0, ticks = 2;
+    unsigned int            tg;
     int                     edicts;
     int                     monsters;
     int                     heapused;
@@ -760,20 +1026,34 @@ void                        jo_main(void)
     jo_core_init(JO_COLOR_Black);
     /* 24 bit colors: dark scenes need the fine steps the default 15 bit colors lose */
     jo_vdp2_set_color_ram_mode(JO_VDP2_COLOR_RAM_1024_24_BITS);
+    /* On a real Saturn that change damages the colors of the text (the two halves of the color
+       memory are one until the new mode starts), and it came out black. Set them again, as 24 bit
+       colors: jo_set_printf_palette_color() does not know this mode. */
+    jo_core_run_frame();
+    jo_core_run_frame();
+    text_colors();
     jo_print(0, 0, "QUAKE ENGINE - SEGA SATURN PORT");
     jo_core_run_frame();
 
-    if (!cart_ready())
+    cart = cart_ready();
+    if (!cart)
     {
-        jo_print(0, 3, "No 4 MB RAM cartridge found.");
-        jo_print(0, 5, "In the emulator, set the cartridge");
-        jo_print(0, 6, "to 4 MB (32 Mbit) RAM, then restart.");
-        jo_printf(0, 8, "Cartridge ID read: %x", (int)JO_RAM_CARTRIDGE_ID);
-        sat_halt();
+        jo_print(0, 18, "The 4 MB RAM cartridge is missing,");
+        jo_print(0, 19, "or does not keep what is written to it.");
+        jo_print(0, 21, "Take a photo of this screen.");
+        report_halt();
     }
+    /* long enough to read, or to take a photo */
+    for (hold = 0; hold < (cart > 1 ? 600 : 60); ++hold)
+        jo_core_run_frame();
+    hold = 0;
+    for (frames = 3; frames < 22; ++frames)
+        jo_print(0, (int)frames, "                                        ");
 
     jo_fs_set_read_sector_count(16);
     sound_start();
+    load_start = jo_core_get_vblank_count();
+    sat_pack_map("start");
     if (DIAG)
         jo_core_add_vblank_callback(dg_vblank);
     QSat_Init(CART_ADDRESS, CART_BYTES);
@@ -794,13 +1074,8 @@ void                        jo_main(void)
             demo_on = true;
             QSat_DemoStart(DEMO_SEED);
         }
-        /* the game (monsters, physics, scripts) thinks 15 times a second; the picture is drawn 30 times */
-        if (paused)
-            --frames;               /* nothing moves; the same half comes next */
-        else if (!(frames & 1))
-            QSat_Frame();
-        else
-            QSat_FrameRest();       /* the second half of that step */
+        if (!active || con_visible)
+            run_game(2);            /* still loading */
         ++pictures;
         t1 = jo_get_ticks();
         ++frames;
@@ -812,9 +1087,11 @@ void                        jo_main(void)
             con_visible = false;
             jo_clear_screen();
             /* from here the VDP1 gets whole frames to draw, and shows only finished pictures */
-            jo_core_set_framerate(2);
-            /* the VDP1 cuts pieces off at the edges of the picture */
-            __jo_vdp1_set_window(0, 0, 703, 479, 32767, 352, 240);
+            set_picture_mode(0);
+            load_time = (int)(jo_core_get_vblank_count() - load_start) / 60;
+            jo_core_add_vblank_callback(vd_vblank);
+            __jo_core_set_interrupt_handler(JO_VECTOR_SPRITE_END, vd_end);
+            __jo_core_enable_scu_interrupts(JO_SCU_INT_SPRITE_END);
             vb_mark = jo_core_get_vblank_count();
         }
         t2 = t3 = t1;
@@ -825,6 +1102,11 @@ void                        jo_main(void)
             {
                 paused = !paused;
                 jo_print(19, 13, paused ? "PAUSED" : "      ");
+                jo_printf(17, 15, "%s ", paused ? picture_modes[picture_mode].name : "       ");
+                if (paused)
+                    jo_printf(14, 17, "BRIGHTNESS %d ", brightness);
+                else
+                    jo_print(14, 17, "              ");
             }
             start_was = start;
             buttons = read_buttons();
@@ -835,12 +1117,31 @@ void                        jo_main(void)
                     show_numbers = !show_numbers;
                     jo_print(0, 0, "                                            ");
                     jo_print(0, 1, "                                            ");
+                    jo_print(0, 2, "                                            ");
                 }
                 x_was = (buttons & 64) != 0;
+                /* L and R: the other picture modes */
+                if ((buttons & 48) && !lr_was)
+                {
+                    set_picture_mode((picture_mode + ((buttons & 32) ? 1 : PICTURE_MODES - 1)) % PICTURE_MODES);
+                    jo_printf(17, 15, "%s ", picture_modes[picture_mode].name);
+                }
+                lr_was = (buttons & 48) != 0;
+                /* up and down: brightness */
+                if ((buttons & 12) && !ud_was)
+                {
+                    brightness += (buttons & 4) ? 1 : -1;
+                    brightness = brightness < 0 ? 0 : brightness > BRIGHTNESS_MAX ? BRIGHTNESS_MAX : brightness;
+                    load_screen_palette();
+                    jo_printf(14, 17, "BRIGHTNESS %d ", brightness);
+                }
+                ud_was = (buttons & 12) != 0;
                 if (buttons & (1024 | 256))
                 {
                     paused = false;
                     jo_print(19, 13, "      ");
+                    jo_print(17, 15, "        ");
+                    jo_print(14, 17, "              ");
                     if (buttons & 1024)
                         QSat_NextMap();
                     else
@@ -895,10 +1196,10 @@ void                        jo_main(void)
                 }
             }
             if (tour_step < 0 && !paused)
-                QSat_Input(buttons);
+                QSat_Input(buttons, ticks);
             if (tour_step >= 0)
                 tour_camera();
-            else if (QSat_View((frames & 1), &px, &py, &pz, &yaw, &pitch))
+            else if (QSat_View((game_half ? 1 : 3) + game_ticks, &px, &py, &pz, &yaw, &pitch))
             {
                 if (loading_up)
                 {
@@ -910,9 +1211,16 @@ void                        jo_main(void)
             }
             /* sharpen textures with the time the last picture had left */
             r_tex_budget = last_work < 18 ? 12288 : last_work < 24 ? 6144 : 3072;
-            R_Sat_Frame();
+            R_Sat_Begin();
+            tg = jo_get_ticks();
+            if (!paused)
+                run_game(ticks);
+            tg = jo_get_ticks() - tg;
+            t_game += tg;
+            t_build -= tg;
+            __jo_vdp1_no_clear = R_Sat_End() > 20 && picture_modes[picture_mode].height == 240;
             if (!paused && !PHOTO)
-                show_messages();
+                show_messages(ticks > 2 ? ticks >> 1 : 1);
             tint_screen(PHOTO ? 0 : r_hud_tint);
             t2 = jo_get_ticks();
             R_Sat_Emit();
@@ -942,6 +1250,9 @@ void                        jo_main(void)
             vb_now = jo_core_get_vblank_count();
             if (tour_step >= 0)
                 tour_count_frame((int)(t3 - t0), (int)(vb_now - vb_frame));
+            ticks = (int)(vb_now - vb_frame);
+            if (ticks > 8)
+                ticks = 8;
             vb_frame = vb_now;
         }
 
@@ -960,6 +1271,11 @@ void                        jo_main(void)
             {
                 jo_printf(0, 0, "%d.%d FPS  game %d draw %d jo %d  q %d m %d ", fps10 / 10, fps10 % 10, t_game / 32, t_build / 32, t_jo / 32, r_stat_quads, r_stat_ents);
                 jo_printf(0, 1, "%s %d %d %d  load %ds mem %d %d  ", map, px, py, pz, load_time, heapused / 1024, QSat_LowUsed() / 1024);
+                if (picture_modes[picture_mode].height == 480)
+                    jo_printf(0, 2, "%s chip: cut %d of %d, at %d    ", picture_modes[picture_mode].name, (int)vd_cut, (int)vd_fields, (int)vd_at);
+                else
+                    jo_printf(0, 2, "%s chip %d ms  disc %d/%d/%d       ", picture_modes[picture_mode].name, (int)vd_ms, sat_pack_hits, sat_pack_misses, (int)__jo_cd_wrong_sector_total);
+                vd_cut = vd_fields = 0;
             }
             t_game = t_build = t_emit = t_jo = 0;
         }

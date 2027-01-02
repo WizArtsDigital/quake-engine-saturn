@@ -42,17 +42,17 @@ static int	p_ground, p_nextweapon;
 /* what the renderer shows in the player's hands (sat_model.h) */
 extern int	r_weapon_model, r_weapon_frame, r_weapon_bob;
 
-/* The pad, once per picture. Turning is per picture so it feels smooth. */
-void QSat_Input (int buttons)
+/* The pad, once per picture. ticks: how long the last picture took, in 1/60 s: turning is as fast at any picture rate. */
+void QSat_Input (int buttons, int ticks)
 {
 	if (buttons & ~p_buttons & BTN_WEAPON)
 		p_nextweapon = 1;
 	p_buttons = buttons;
 	p_pressed |= buttons;
-	if (buttons & BTN_LEFT)  p_yaw += 4;
-	if (buttons & BTN_RIGHT) p_yaw -= 4;
-	if (buttons & BTN_LOOKDOWN) p_pitch += 2;
-	if (buttons & BTN_LOOKUP)   p_pitch -= 2;
+	if (buttons & BTN_LEFT)  p_yaw += 2 * ticks;
+	if (buttons & BTN_RIGHT) p_yaw -= 2 * ticks;
+	if (buttons & BTN_LOOKDOWN) p_pitch += ticks;
+	if (buttons & BTN_LOOKUP)   p_pitch -= ticks;
 	if (p_pitch > 70) p_pitch = 70;
 	if (p_pitch < -70) p_pitch = -70;
 	if (p_yaw >= 360) p_yaw -= 360;
@@ -188,18 +188,18 @@ void Sat_PlayerMoved (void)
 }
 
 /*
-The camera. The game moves 15 times a second and the picture 30 times, so
-every other picture shows the point halfway. half: 1 for those.
+The camera. The game moves 15 times a second and the picture up to 30 times, so
+a picture shows a point in between. part: how far into the step, 0 to 4 quarters.
 */
-int QSat_View (int half, int *x, int *y, int *z, int *yaw, int *pitch)
+int QSat_View (int part, int *x, int *y, int *z, int *yaw, int *pitch)
 {
 	int	h;
 
 	if (!sv.active || p_serial != sat_map_serial || !p_ready)
 		return 0;
-	*x = half ? (p_old[0] + p_org[0]) >> 1 : p_org[0];
-	*y = half ? (p_old[1] + p_org[1]) >> 1 : p_org[1];
-	h  = half ? (p_old[2] + p_org[2]) >> 1 : p_org[2];
+	*x = p_old[0] + ((p_org[0] - p_old[0]) * part >> 2);
+	*y = p_old[1] + ((p_org[1] - p_old[1]) * part >> 2);
+	h  = p_old[2] + ((p_org[2] - p_old[2]) * part >> 2);
 	if (p_ground && h > p_smoothz)
 	{
 		/* up a stair: rise over a few pictures, never more than 12 units behind */

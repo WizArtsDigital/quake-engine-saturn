@@ -489,6 +489,7 @@ int	sat_map_serial;		// SATURN PORT: goes up each time the level memory is throw
 void Host_ClearMemory (void)
 {
 #ifdef SATURN_PORT
+	{ extern void R_Sat_Stop (void); R_Sat_Stop (); }	/* the second CPU may be drawing from it */
 	sat_map_serial++;
 #endif
 	Con_DPrintf ("Clearing memory\n");

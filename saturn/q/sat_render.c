@@ -54,14 +54,52 @@ static int		r_black;		/* darkest palette entry that is not index 0 */
 extern int		sat_map_serial;
 static model_t		*r_world;
 static int		r_serial = -1;
-static rvert_t		*r_verts;		/* world vertices, 28.4 */
-/* per-frame cache: a corner shared by several faces is worked out once */
-static int		*r_vstamp;		/* frame this vertex was last worked out */
-static rvert_t		*r_vcam;		/* camera space, 28.4 */
-static short		*r_vscr;		/* screen x, y (only when inside the view) */
-static byte		*r_vcode;		/* which edges of the view it is outside of */
+
+/*
+Everything a picture needs over and over is kept in the Saturn's own fast RAM: one look at the
+cartridge costs as much as 30 instructions. What does not fit there is packed so that one look
+(16 bytes) brings all of it.
+*/
+#define	R_FASTVERTS	8400
+#define	R_FASTFACES	6200
+static short		r_vposbuf[R_FASTVERTS * 3];
+static unsigned short	r_vmapbuf[R_FASTVERTS];
+static unsigned short	r_fvisbuf[R_FASTFACES];
+static short		*r_vpos;		/* world vertices, 13.3 */
+static unsigned short	*r_vmap;		/* vertex -> its place in r_vc, if it was worked out this picture */
+static unsigned short	*r_fvis;		/* face: r_visframe << 1 | SURF_PLANEBACK */
+
+/* a corner shared by several faces is worked out once per picture */
+#define	R_MAXCACHE	1536
+typedef struct
+{
+	int	key;		/* vertex | r_curpart */
+	short	sx, sy;		/* on the screen (only in front of the camera) */
+	int	z;
+	int	code;		/* which edges of the view it is outside of */
+} rv_t;
+static rv_t		r_vc[R_MAXCACHE] __attribute__((aligned(16)));
+static int		r_vcount, r_vspare;
+static int		r_curpart;		/* 0: the world, else (number of the moving part + 1) << 16 */
+static int		r_mat[9] __attribute__((aligned(16)));	/* right, up, forward: 2.16 */
+static short		r_vmat[9] __attribute__((aligned(16)));	/* forward, right, up: 2.14, for the vertices */
+
+/* the BSP tree, packed for the walk */
+typedef struct
+{
+	short		vis;			/* r_visframe when something in it can be seen */
+	byte		type;			/* of the plane */
+	byte		count;			/* faces in it and below it, at most 255 */
+	short		mm[6];
+	int		dist;			/* of the plane, 16.16 */
+	short		child[2];		/* -1: nothing to draw there */
+	unsigned short	first, num;		/* faces */
+	unsigned short	plane;
+	short		items;			/* r_framestamp when something has its place in it or below it */
+} rnode_t;
+static rnode_t		*r_node;
+
 static int		r_framestamp;
-static int		r_vertstamp;		/* like r_framestamp, but each moving part has its own */
 static rvert_t		r_camu;			/* camera position in whole units */
 static byte		*r_facecolor;		/* one palette index per face */
 
@@ -73,14 +111,10 @@ static int		r_sintab[360];		/* sine of each degree, 2.12 */
 static int		r_right[3], r_up[3], r_fwd[3];	/* 2.12 */
 static int		r_plane[4][3];		/* view edges, world space, 2.12 */
 
-/* the place of each node's faces in this frame's near to far list */
-typedef struct { int stamp; short own, far; } rnodepos_t;
-static rnodepos_t	*r_nodepos;
-
 /* doors, lifts and other moving parts */
 #define	R_MAXPARTS	64
 #define	R_MAXPARTFACES	256
-typedef struct { msurface_t *surf; int part; short pos; int dist; } rpartface_t;
+typedef struct { msurface_t *surf; int part; int pos; int dist; } rpartface_t;	/* pos: node * 2 + side */
 static edict_t		*r_parts[R_MAXPARTS];
 static model_t		*r_partmodel[R_MAXPARTS];
 static int		r_numparts;
@@ -89,9 +123,9 @@ static rpartface_t	r_partfaces[R_MAXPARTFACES];
 static int		r_numpartfaces;
 static rvert_t		r_partcam[R_MAXPARTS];	/* the camera as seen from the part, which has moved */
 
-static msurface_t	*r_faces[R_MAXFACES];
+static unsigned short	r_faces[R_MAXFACES];
 static int		r_numfaces;
-static rquad_t		r_quads[R_MAXQUADS];
+static rquad_t		*r_quads;		/* only for the flat colors */
 static int		r_numquads;
 
 int	r_stat_faces, r_stat_quads, r_stat_leaf;
@@ -196,22 +230,22 @@ static void R_Sat_NewMap (void)
 
 	r_world = m;
 	r_serial = sat_map_serial;
-	r_verts = Hunk_AllocName (m->numvertexes * sizeof(rvert_t), "satverts");
+	r_vpos = m->numvertexes <= R_FASTVERTS ? r_vposbuf : Hunk_AllocName (m->numvertexes * 6, "satverts");
+	r_vmap = m->numvertexes <= R_FASTVERTS ? r_vmapbuf : Hunk_AllocName (m->numvertexes * 2, "satverts");
+	r_fvis = m->numsurfaces <= R_FASTFACES ? r_fvisbuf : Hunk_AllocName (m->numsurfaces * 2, "satfaces");
+	r_visframe = 0;
+	r_quads = Hunk_AllocName (R_MAXQUADS * sizeof(rquad_t), "satquads");
 	r_facecolor = Hunk_AllocName (m->numsurfaces, "satfaces");
-	r_vstamp = Hunk_AllocName (m->numvertexes * sizeof(int), "satcache");
-	r_vcam = Hunk_AllocName (m->numvertexes * sizeof(rvert_t), "satcache");
-	r_vscr = Hunk_AllocName (m->numvertexes * 2 * sizeof(short), "satcache");
-	r_vcode = Hunk_AllocName (m->numvertexes, "satcache");
-
 	for (i = 0; i < m->numvertexes; i++)
 	{
-		r_verts[i].x = (int)(m->vertexes[i].position[0] * 16.0f);
-		r_verts[i].y = (int)(m->vertexes[i].position[1] * 16.0f);
-		r_verts[i].z = (int)(m->vertexes[i].position[2] * 16.0f);
+		r_vpos[i*3] = (short)(int)(m->vertexes[i].position[0] * 8.0f);
+		r_vpos[i*3+1] = (short)(int)(m->vertexes[i].position[1] * 8.0f);
+		r_vpos[i*3+2] = (short)(int)(m->vertexes[i].position[2] * 8.0f);
 	}
 
 	for (i = 0, s = m->surfaces; i < m->numsurfaces; i++, s++)
 	{
+		r_fvis[i] = (s->flags & SURF_PLANEBACK) ? 1 : 0;
 		base = s->texinfo->texture ? s->texinfo->texture->sat_basecolor : 1;
 		if (s->flags & (SURF_DRAWSKY | SURF_DRAWTURB))
 			light = 200;			/* sky and liquids light themselves */
@@ -237,8 +271,33 @@ static void R_Sat_NewMap (void)
 	t_modelbytes = M_NewMap ();
 	T_NewMap (m->name);
 
-	r_nodepos = Hunk_AllocName (m->numnodes * sizeof(rnodepos_t), "satnodes");
-	r_vertstamp = 0;
+	{
+		rnode_t	*rn = r_node = Hot_Alloc (m->numnodes * sizeof(rnode_t), "satnodes");
+		mnode_t	*mn = m->nodes;
+
+		for (i = 0; i < m->numnodes; i++, rn++, mn++)
+		{
+			rn->vis = 0;
+			rn->type = mn->plane->type;
+			for (j = 0; j < 6; j++)
+				rn->mm[j] = mn->minmaxs[j];
+			rn->dist = mn->plane->fdist;
+			for (j = 0; j < 2; j++)
+				rn->child[j] = mn->children[j]->contents < 0 ? -1 : mn->children[j] - m->nodes;
+			rn->first = mn->firstsurface;
+			rn->num = mn->numsurfaces;
+			rn->plane = mn->plane - m->planes;
+			rn->items = 0;
+		}
+		for (i = m->numnodes - 1, rn--; i >= 0; i--, rn--)
+		{
+			c = rn->num;
+			for (j = 0; j < 2; j++)
+				if (rn->child[j] > i)
+					c += r_node[rn->child[j]].count;
+			rn->count = c > 255 ? 255 : c;
+		}
+	}
 	n = m->numsurfaces - m->nummodelsurfaces;
 	r_partcenter = Hunk_AllocName ((n + 1) * sizeof(rvert_t), "satparts");
 	for (i = 0; i < n; i++)
@@ -247,9 +306,9 @@ static void R_Sat_NewMap (void)
 		for (j = 0; j < s->numedges; j++)
 		{
 			c = R_FaceVertex (m, s, j);
-			r_partcenter[i].x += r_verts[c].x;
-			r_partcenter[i].y += r_verts[c].y;
-			r_partcenter[i].z += r_verts[c].z;
+			r_partcenter[i].x += r_vpos[c*3+0] << 1;
+			r_partcenter[i].y += r_vpos[c*3+1] << 1;
+			r_partcenter[i].z += r_vpos[c*3+2] << 1;
 		}
 		if (s->numedges)
 		{
@@ -310,6 +369,16 @@ static void R_SetupView (void)
 	r_right[0] = sy;             r_right[1] = -cy;            r_right[2] = 0;
 	r_up[0] = (sp * cy) >> 12;   r_up[1] = (sp * sy) >> 12;   r_up[2] = cp;
 
+	for (i = 0; i < 3; i++)
+	{
+		r_mat[i] = r_right[i] << 4;
+		r_mat[3 + i] = r_up[i] << 4;
+		r_mat[6 + i] = r_fwd[i] << 4;
+		r_vmat[i] = r_fwd[i] << 2;
+		r_vmat[3 + i] = r_right[i] << 2;
+		r_vmat[6 + i] = r_up[i] << 2;
+	}
+
 	/* the four edges of the picture as planes facing inward */
 	for (i = 0; i < 3; i++)
 	{
@@ -337,6 +406,30 @@ static int R_CullBox (short *mm)
 	return false;
 }
 
+/*
+The same for the boxes of the tree. clip: the edges that still have to be looked at, one bit
+each; a box completely inside an edge has only boxes inside it, which need not look again.
+Returns what is left of clip, or -1 when the box is outside. Faces and boxes are in whole units.
+*/
+static int	r_edge[4][4];		/* x, y, z, distance of the camera */
+
+static __inline__ int R_ClipBox (short *mm, int clip)
+{
+	int	*e = r_edge[0], bit, a, b, c, d;
+
+	for (bit = 1; bit < 16; bit <<= 1, e += 4)
+	{
+		if (!(clip & bit))
+			continue;
+		a = (short)e[0]; b = (short)e[1]; c = (short)e[2]; d = e[3];
+		if ((a >= 0 ? mm[3] : mm[0]) * a + (b >= 0 ? mm[4] : mm[1]) * b + (c >= 0 ? mm[5] : mm[2]) * c < d)
+			return -1;
+		if ((a >= 0 ? mm[0] : mm[3]) * a + (b >= 0 ? mm[1] : mm[4]) * b + (c >= 0 ? mm[2] : mm[5]) * c >= d)
+			clip &= ~bit;
+	}
+	return clip;
+}
+
 static void R_MarkLeaves (mleaf_t *viewleaf)
 {
 	byte	*vis;
@@ -353,73 +446,21 @@ static void R_MarkLeaves (mleaf_t *viewleaf)
 		leaf = &r_world->leafs[i + 1];
 		mark = leaf->firstmarksurface;
 		for (c = leaf->nummarksurfaces; c > 0; c--)
-			(*mark++)->visframe = r_visframe;
+		{
+			unsigned short	*fv = &r_fvis[*mark++ - r_world->surfaces];
+
+			*fv = (*fv & 1) | (r_visframe << 1);
+		}
 		node = (mnode_t *)leaf;
 		do
 		{
 			if (node->visframe == r_visframe)
 				break;
 			node->visframe = r_visframe;
+			if (node->contents >= 0)
+				r_node[node - r_world->nodes].vis = (short)r_visframe;
 			node = node->parent;
 		} while (node);
-	}
-}
-
-/* near to far: collect the faces to draw */
-static void R_WalkNode (mnode_t *node)
-{
-	mplane_t	*plane;
-	msurface_t	*surf;
-	fixed64_t	d;
-	int		side, c;
-	rnodepos_t	*np;
-
-	for (;;)
-	{
-		if (node->contents == CONTENTS_SOLID)
-			return;
-		if (node->visframe != r_visframe)
-			return;
-		if (node->contents < 0)
-			return;		/* a leaf: its faces were marked already */
-		if (R_CullBox (node->minmaxs))
-			return;
-
-		plane = node->plane;
-		/* camera 28.4 -> 16.16 is << 12; plane normal 2.30, distance 16.16 */
-		if (plane->type < 3)
-		{
-			/* most walls and floors are square to an axis: no multiply needed */
-			d = ((&r_cam.x)[plane->type] << 12) - plane->fdist;
-		}
-		else
-		{
-			d = (fixed64_t)(r_cam.x << 12) * plane->fnormal[0]
-			  + (fixed64_t)(r_cam.y << 12) * plane->fnormal[1]
-			  + (fixed64_t)(r_cam.z << 12) * plane->fnormal[2];
-			d = (d >> 30) - plane->fdist;
-		}
-		side = d >= 0 ? 0 : 1;
-
-		R_WalkNode (node->children[side]);	/* the side the camera is on first */
-		np = &r_nodepos[node - r_world->nodes];
-		np->own = r_numfaces;
-
-		surf = r_world->surfaces + node->firstsurface;
-		for (c = node->numsurfaces; c > 0; c--, surf++)
-		{
-			if (surf->visframe != r_visframe)
-				continue;
-			if (((surf->flags & SURF_PLANEBACK) ? 1 : 0) != side)
-				continue;	/* faces away from the camera */
-			if (r_numfaces < R_MAXFACES)
-				r_faces[r_numfaces++] = surf;
-		}
-
-		np->far = r_numfaces;
-		np->stamp = r_framestamp * 2 + side;
-
-		node = node->children[!side];		/* then the far side */
 	}
 }
 
@@ -500,6 +541,7 @@ static void R_AddQuad (short *p0, short *p1, short *p2, short *p3, int color)
 #include "sat_tex.h"
 static int R_CullBox (short *mm);
 static fixed64_t R_PointDist (rvert_t *p, mplane_t *plane);
+static int R_AddItem (msurface_t *surf, int part, rvert_t *at);
 #include "sat_model.h"
 
 /* Signed distance of a point (28.4) to a plane, in 16.16. */
@@ -516,22 +558,48 @@ static fixed64_t R_PointDist (rvert_t *p, mplane_t *plane)
 }
 
 /*
-Doors, lifts and the like. The world comes out of the BSP tree in near to far
-order; the VDP1 has nothing else to go by, so each face of a moving part needs
-its place in that list. Walk its middle down the same tree: at every node it
-is either nearer than the node's own faces or farther.
+Everything that is not part of the world (moving parts, monsters, items ...) needs its place in
+the near to far order too. The walk below finds it on its way: each thing is followed down the
+same tree, and noted where the walk will not go deeper on its side of the plane.
 */
+static int R_AddItem (msurface_t *surf, int part, rvert_t *at)
+{
+	rpartface_t	t;
+	rnode_t		*rn;
+	int		n = 0, side, c, x, y, z;
+
+	if (r_numpartfaces >= R_MAXPARTFACES)
+		return 0;
+	for (;;)
+	{
+		rn = &r_node[n];
+		rn->items = (short)r_framestamp;
+		side = R_PointDist (at, &r_world->planes[rn->plane]) >= 0 ? 0 : 1;
+		c = rn->child[side];
+		if (c < 0 || r_node[c].vis != (short)r_visframe)
+			break;
+		n = c;
+	}
+	t.surf = surf;
+	t.part = part;
+	t.pos = n * 2 + side;
+	x = at->x - r_cam.x; y = at->y - r_cam.y; z = at->z - r_cam.z;
+	t.dist = (x < 0 ? -x : x) + (y < 0 ? -y : y) + (z < 0 ? -z : z);
+	for (c = r_numpartfaces++; c > 0 && r_partfaces[c - 1].dist > t.dist; c--)
+		r_partfaces[c] = r_partfaces[c - 1];
+	r_partfaces[c] = t;
+	return t.dist;
+}
+
+/* Doors, lifts and the like: each face goes where its middle is. */
 static void R_AddParts (void)
 {
-	int		i, j, n, side, lo, back;
+	int		i, j, n, back;
 	short		mm[6];
 	edict_t		*e;
 	model_t		*pm;
 	msurface_t	*s;
-	mnode_t		*node;
-	rnodepos_t	*np;
 	rvert_t		cam, p, *c;
-	rpartface_t	*pf, t;
 
 	r_numpartfaces = 0;
 	for (i = 0; i < r_numparts; i++)
@@ -575,38 +643,17 @@ static void R_AddParts (void)
 			p.y = c->y + r_cam.y - cam.y + (((s->plane->fnormal[1] >> 14) * j) >> 16);
 			p.z = c->z + r_cam.z - cam.z + (((s->plane->fnormal[2] >> 14) * j) >> 16);
 
-			lo = 0;
-			for (node = r_world->nodes; node->contents >= 0; node = node->children[side])
-			{
-				np = &r_nodepos[node - r_world->nodes];
-				if ((np->stamp >> 1) != r_framestamp)
-					break;			/* nothing of the world was drawn beyond here */
-				side = R_PointDist (&p, node->plane) >= 0 ? 0 : 1;
-				if (side != (np->stamp & 1))
-					lo = np->far;
-			}
-			t.surf = s;
-			t.part = i;
-			t.pos = lo;
-			p.x -= r_cam.x; p.y -= r_cam.y; p.z -= r_cam.z;
-			t.dist = (p.x < 0 ? -p.x : p.x) + (p.y < 0 ? -p.y : p.y) + (p.z < 0 ? -p.z : p.z);
-			for (j = r_numpartfaces++; j > 0; j--)
-			{
-				pf = &r_partfaces[j - 1];
-				if (pf->pos < t.pos || (pf->pos == t.pos && pf->dist <= t.dist))
-					break;
-				r_partfaces[j] = *pf;
-			}
-			r_partfaces[j] = t;
+			R_AddItem (s, i, &p);
 		}
 	}
 }
 
-static void R_DrawFace (msurface_t *s)
+static void R_DrawFace (int face)
 {
 	static rvert_t	bufa[R_MAXPOLY], bufb[R_MAXPOLY];
 	static short	scr[R_MAXPOLY][2];
-	static int	vidx[64];
+	static rv_t	*vidx[64];
+	msurface_t	*s = r_world->surfaces + face;
 	rvert_t		*in, *out, *tmp;
 	int		i, n, p, color, z, k, ormask, andmask, vi;
 
@@ -619,11 +666,11 @@ static void R_DrawFace (msurface_t *s)
 	for (i = 0; i < n; i++)
 	{
 		vi = R_FaceVertex (r_world, s, i);
-		if (r_vstamp[vi] != r_vertstamp)
-			R_CacheVertex (vi);
-		vidx[i] = vi;
-		ormask |= r_vcode[vi] & 31;
-		andmask &= r_vcode[vi];
+		vidx[i] = R_Vertex (vi);
+		if (r_vcount == R_MAXCACHE)
+			return;
+		ormask |= vidx[i]->code & 31;
+		andmask &= vidx[i]->code;
 	}
 	if (andmask)
 		return;			/* completely outside one edge of the view */
@@ -633,14 +680,16 @@ static void R_DrawFace (msurface_t *s)
 		/* completely inside (most faces): the corners are ready */
 		for (i = 0; i < n; i++)
 		{
-			scr[i][0] = r_vscr[vidx[i]*2];
-			scr[i][1] = r_vscr[vidx[i]*2+1];
+			scr[i][0] = vidx[i]->sx;
+			scr[i][1] = vidx[i]->sy;
 		}
 	}
 	else
 	{
 		for (i = 0; i < n; i++)
-			bufa[i] = r_vcam[vidx[i]];
+		{
+			R_VertexPos (vidx[i]->key & 0xffff, &bufa[i]);
+		}
 		in = bufa;
 		out = bufb;
 		for (p = 0; p < 5; p++)
@@ -672,7 +721,7 @@ static void R_DrawFace (msurface_t *s)
 	}
 
 	/* cut into four-sided pieces sharing the first corner */
-	color = r_facecolor[s - r_world->surfaces];
+	color = r_facecolor[face];
 	for (i = 1; i + 2 < n; i += 2)
 		R_AddQuad (scr[0], scr[i], scr[i+1], scr[i+2], color);
 	if (i + 1 < n)
@@ -721,42 +770,200 @@ static mleaf_t *R_ViewLeaf (void)
 	}
 }
 
-/* Work out one picture. Returns the number of quads; R_Sat_Emit() draws them. */
-/* The world's faces near to far, with the moving parts slotted in. */
-static void R_DrawAll (void (*draw) (msurface_t *))
+static void R_DrawFaces (int face, int count, int want)
 {
-	rvert_t		world = r_cam;
-	rpartface_t	*pf = r_partfaces;
-	int		i, left = r_numpartfaces, base = r_vertstamp + 1;
-
-	for (i = 0; i <= r_numfaces && r_numquads < R_MAXQUADS; i++)
-	{
-		if (left && pf->pos <= i)
-		{
-			for (; left && pf->pos <= i; left--, pf++)
-			{
-				if (!pf->surf)
-				{
-					r_cam = world;
-					M_DrawEnt (pf->part);
-					continue;
-				}
-				/* the part has moved: same as the camera having moved the other way */
-				r_cam = r_partcam[pf->part];
-				r_vertstamp = base + 1 + pf->part;
-				draw (pf->surf);
-			}
-			r_cam = world;
-		}
-		r_vertstamp = base;
-		if (i < r_numfaces)
-			draw (r_faces[i]);
-	}
-	r_cam = world;
-	r_vertstamp = base + R_MAXPARTS + 1;
+	for (; count > 0; count--, face++)
+		if (r_fvis[face] == want)
+			R_DrawFace (face);
 }
 
-int R_Sat_Frame (void)
+static void	(*s_draw) (int first, int count, int want);	/* the faces whose r_fvis is want */
+
+/* The things whose place is on this side of this node, nearest first. */
+static void S_Items (int pos)
+{
+	rpartface_t	*pf = r_partfaces;
+	int		i, face;
+
+	for (i = r_numpartfaces; i > 0; i--, pf++)
+	{
+		if (pf->pos != pos)
+			continue;
+		if (!pf->surf)
+		{
+			if (s_num < S_MAXRECS)
+			{
+				s_recs[s_num].flags = S_ENT;
+				s_recs[s_num].image = pf->part;
+				S_MEM (s_count) = ++s_num;
+			}
+			continue;
+		}
+		/* the part has moved: same as the camera having moved the other way */
+		S_SetCam (&r_partcam[pf->part]);
+		r_curpart = (pf->part + 1) << 16;
+		face = pf->surf - r_world->surfaces;
+		s_draw (face, 1, r_fvis[face]);
+		S_SetCam (&r_cam);
+		r_curpart = 0;
+	}
+}
+
+/* Near to far through the tree, drawing. What is outside the view is left out whole. */
+static void S_Walk (int num, int clip)
+{
+	rnode_t		*node;
+	mplane_t	*plane;
+	fixed64_t	d;
+	int		side, c, items;
+
+	while (num >= 0)
+	{
+		node = &r_node[num];
+		if (node->vis != (short)r_visframe)
+			return;
+		items = node->items == (short)r_framestamp;
+		if (clip)
+		{
+			c = R_ClipBox (node->mm, clip);
+			if (c >= 0)
+				clip = c;
+			else if (!items)
+				return;
+		}
+
+		/* camera 28.4 -> 16.16 is << 12; plane normal 2.30, distance 16.16 */
+		if (node->type < 3)
+		{
+			/* most walls and floors are square to an axis: no multiply needed */
+			side = ((&r_cam.x)[node->type] << 12) >= node->dist ? 0 : 1;
+		}
+		else
+		{
+			plane = &r_world->planes[node->plane];
+			d = (fixed64_t)(r_cam.x << 12) * plane->fnormal[0]
+			  + (fixed64_t)(r_cam.y << 12) * plane->fnormal[1]
+			  + (fixed64_t)(r_cam.z << 12) * plane->fnormal[2];
+			side = (d >> 30) >= node->dist ? 0 : 1;
+		}
+
+		/* the side the camera is on first */
+		if (items)
+			S_Items (num * 2 + side);
+		if (node->child[side] >= 0)
+			S_Walk (node->child[side], clip);
+
+		/* its own faces: seen from here, and facing the camera */
+		if (node->num)
+			s_draw (node->first, node->num, ((r_visframe << 1) | side) & 0xffff);
+
+		/* then the far side */
+		if (items)
+			S_Items (num * 2 + !side);
+		num = node->child[!side];
+	}
+}
+
+static void R_DrawAll (void (*draw) (int, int, int))
+{
+	s_num = 0;
+	S_SetCam (&r_cam);
+	r_curpart = 0;
+	r_vcount = 0;
+	s_draw = draw;
+	S_Walk (0, 15);
+}
+
+static __inline__ int S_Hidden (srec_t *r)
+{
+	if (r->flags & S_ENT)
+		return M_EntHidden (r->image);
+	return !(r->flags & S_NOTEST) && C_Hidden (r->xy);
+}
+
+/* The second CPU's whole job for a picture. */
+static void S_Main (void *unused)
+{
+	int	i;
+
+	R_DrawAll (S_Faces);
+
+	S_MEM (s_wants) = 1;
+	i = 0;
+	if (S_MEM (s_mine))
+		while ((i = S_MEM (s_from)) < 0)
+			S_PAUSE ();
+	if (!i)
+		C_Clear ();
+	while (i < s_num)
+	{
+		srec_t	*r = &s_recs[i];
+
+		i += r->flags & S_SPLIT ? 3 : 1;
+		if (S_Hidden (r))
+			r->flags |= S_GONE;
+		S_MEM (s_checked) = i;
+	}
+	S_MEM (s_checked) = s_num;
+	S_MEM (s_done) = 1;
+}
+
+extern void	sat_second_cpu (void (*job) (void *));	/* main.c: starts it, and empties the cache of this one */
+
+/* Before the memory a picture is made from goes away (a new map). */
+void R_Sat_Stop (void)
+{
+	if (s_busy)
+		while (!S_MEM (s_done))
+			;
+	s_busy = 0;
+}
+
+static void R_Consume (void)
+{
+	int	i = 0, n, mine;
+	srec_t	*r;
+
+	S_MEM (s_mine) = 1;
+	mine = !S_MEM (s_wants);
+	if (mine)
+		C_Clear ();
+	else
+		S_MEM (s_from) = 0;		/* it began already, or will now */
+	for (;;)
+	{
+		if (mine && S_MEM (s_wants))
+		{
+			mine = 0;
+			S_MEM (s_from) = i;
+		}
+		n = mine ? S_MEM (s_count) : S_MEM (s_checked);
+		if (i >= n)
+		{
+			if (!mine && S_MEM (s_done) && S_MEM (s_checked) <= i)
+				return;
+			S_PAUSE ();
+			continue;
+		}
+		r = &s_recs[i];
+		i += r->flags & S_SPLIT ? 3 : 1;
+		if (mine ? S_Hidden (r) : r->flags & S_GONE)
+			continue;
+		if (r->flags & S_SOLID)
+			T_DrawRec (r);
+		else if (r->flags & S_ENT)
+			M_DrawEnt (r->image);
+		else
+			T_Split (r);
+	}
+}
+
+/*
+A picture in two halves. R_Sat_Begin finds the faces and sets the second CPU to work; between
+the two the first CPU is free for the game. R_Sat_End draws.
+*/
+int R_Sat_Begin (void)
+
 {
 	mleaf_t	*leaf;
 	int	i;
@@ -768,6 +975,7 @@ int R_Sat_Frame (void)
 
 	R_SetupView ();
 
+	r_vcount = r_curpart = 0;
 	r_numfaces = 0;
 	r_numquads = 0;
 	r_framestamp++;
@@ -788,7 +996,14 @@ int R_Sat_Frame (void)
 		r_visframe++;
 		R_MarkLeaves (leaf);
 	}
-	R_WalkNode (r_world->nodes);
+	for (i = 0; i < 4; i++)
+	{
+		r_edge[i][0] = r_plane[i][0];
+		r_edge[i][1] = r_plane[i][1];
+		r_edge[i][2] = r_plane[i][2];
+		r_edge[i][3] = r_camu.x * r_plane[i][0] + r_camu.y * r_plane[i][1] + r_camu.z * r_plane[i][2];
+	}
+	r_numpartfaces = 0;
 	R_AddParts ();
 	if (t_ready && r_textured)
 		M_AddEnts ();
@@ -801,22 +1016,48 @@ int R_Sat_Frame (void)
 		T_Balance ();
 		t_budget = t_fill ? 1 << 30 : r_tex_budget;
 		t_fill = 0;
+		r_numlast = r_stat_quads;
+		S_MEM (s_count) = S_MEM (s_checked) = S_MEM (s_wants) = S_MEM (s_mine) = 0;
+		S_MEM (s_from) = -1;
+		S_MEM (s_done) = 0;
+		s_busy = 1;
+		sat_second_cpu (S_Main);
+		return 1;
+	}
+	return 1;
+}
+
+int R_Sat_End (void)
+{
+	if (!r_world || !r_havepalette || !sv.active || sv.worldmodel != r_world || r_serial != sat_map_serial)
+	{
+		R_Sat_Stop ();
+		return 0;
+	}
+	if (t_ready && r_textured)
+	{
+		if (!s_busy)
+			return 0;
 		/* these go straight to the hardware side, nearest first, with their depth */
 		r_stat_entquads = 0;
-		r_numlast = r_stat_quads;
-		C_Clear ();
 		M_DrawHud ();
 		M_DrawWeapon ();
-		R_DrawAll (T_DrawFace);
+		R_Consume ();
+		s_busy = 0;
 		r_stat_faces = r_numfaces;
 		r_stat_quads = r_numquads;
 		return r_numquads;
 	}
-	R_DrawAll (R_DrawFace);
+	R_DrawAll (R_DrawFaces);
 
 	r_stat_faces = r_numfaces;
 	r_stat_quads = r_numquads;
 	return r_numquads;
+}
+
+int R_Sat_Frame (void)
+{
+	return R_Sat_Begin () ? R_Sat_End () : 0;
 }
 
 /* Hand the quads of the last R_Sat_Frame() to the hardware side, far to near. */

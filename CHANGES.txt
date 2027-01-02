@@ -268,3 +268,34 @@ Dec 26, 2026 - version 1.0
 The proof of concept, kept as it is from here on. No change to the program:
 license notices in sat_demo.h and sat_photo.h, and a link to id's repository
 in the README.
+
+Jan 1 to 2, 2027 - runs on a real Saturn, and faster
+First full picture on a real console: January 1, 2027.
+Real hardware:
+  sat_cart.c, sat_cart.h (new): tests the RAM cartridge before the engine uses
+    it, and finds a bus timing that suits it.
+  sat_pack.c, sat_pack.h, tools/satmap/make_loads.py, reads.txt (new): one
+    file per map with all it loads, in order, so the drive need not jump.
+  saturn/jo_engine.patch (new): what we changed in Jo Engine.
+    fs.c: a real drive still delivers sectors of the old read after a jump.
+      They were taken for the new ones, and loading failed. The address of
+      every sector is checked now.
+    vdp1_command_pipeline.c: no clearing of a screen that is drawn over anyway.
+  main.c: text colors, and a check of everything written to the cartridge.
+Picture: 704x240 is the default. L and R in the pause change the mode, Up and
+  Down the brightness. Brightness 0 is id's palette, untouched.
+Speed:
+  sat_render.c, sat_tex.h, sat_model.h: the second SH-2 walks the map and does
+    the geometry while the first one runs the game. Pieces hidden behind
+    others are found line by line and not drawn.
+  model.c, model.h, world.c: clip nodes now carry their plane's type and
+    distance (hnode_t), and sit in fast RAM with the renderer's nodes. The
+    list of models moved to the cartridge to make room. Checked on the PC
+    against the float version: 20,116 traces, none with another answer.
+  pr_edict.c, pr_exec.c: statements are read through the cache. The profile
+    counter is off in the Saturn build.
+  host.c, sat_player.c: the game runs by the clock, in half steps.
+host.c: the renderer is stopped before a map's memory goes away.
+engine/host/sys_host.c: an empty R_Sat_Stop for the PC test program.
+Measured in Mednafen, pictures per second: Start 27, E1M1 30 at the start and
+  12 to 14 in a fight. This version is not yet measured on the console.

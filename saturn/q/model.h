@@ -186,7 +186,32 @@ typedef struct
 	int			lastclipnode;
 	vec3_t		clip_mins;
 	vec3_t		clip_maxs;
+#ifdef SATURN_PORT
+	struct hnode_s	*fast;		// the same nodes with their planes in them
+#endif
 } hull_t;
+
+#ifdef SATURN_PORT
+// SATURN PORT: a clip node and what it needs of its plane, next to each other
+typedef struct hnode_s
+{
+	fixed_t			dist;			// 16.16
+	short			children[2];	// negative numbers are contents
+	unsigned short	planenum;
+	byte			type, pad;
+} hnode_t;
+
+// The engine's heap is in the RAM cartridge, which is slow. Tables that are read all the time go
+// to a piece of the Saturn's fast RAM while there is room; else they are read through the cache.
+void	*Hot_Alloc (int size, char *name);	// until the next map
+#ifdef __sh__
+#define	CACHED(p)	((void *)((unsigned int)(p) & ~0x20000000))
+#define	CACHE_PURGE()	(*(volatile unsigned char *)0xFFFFFE92 = 0x11)
+#else
+#define	CACHED(p)	((void *)(p))
+#define	CACHE_PURGE()
+#endif
+#endif
 
 /*
 ==============================================================================

@@ -400,7 +400,9 @@ while (1)
 	if (!--runaway)
 		PR_RunError ("runaway loop error");
 		
-	pr_xfunction->profile++;
+#ifndef SATURN_PORT
+	pr_xfunction->profile++;		// SATURN PORT: a read and a write in slow RAM for each statement
+#endif
 	pr_xstatement = s;
 	
 	if (pr_trace)

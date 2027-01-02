@@ -37,7 +37,51 @@ model_t *Mod_LoadModel (model_t *mod, qboolean crash);
 byte	mod_novis[MAX_MAP_LEAFS/8];
 
 #define	MAX_MOD_KNOWN	256
+#ifdef SATURN_PORT
+model_t	*mod_known;			// in the cartridge: 98 KB of fast RAM have better uses
+
+#define	HOT_BYTES	(192 * 1024)
+static int	hot_mem[HOT_BYTES / 4] __attribute__((aligned(16)));
+static int	hot_used;
+
+void *Hot_Alloc (int size, char *name)
+{
+	byte	*p;
+
+	size = (size + 15) & ~15;
+	if (hot_used + size > HOT_BYTES)
+	{
+		p = Hunk_AllocName (size + 16, name);
+		CACHE_PURGE ();
+		return CACHED (((unsigned long)p + 15) & ~15ul);
+	}
+	p = (byte *)hot_mem + hot_used;
+	hot_used += size;
+	memset (p, 0, size);
+	return p;
+}
+
+static void Mod_FastHull (hull_t *hull, int count, int hot)
+{
+	int			i;
+	hnode_t		*out = hot ? Hot_Alloc (count * sizeof(hnode_t), "fasthull") : CACHED (Hunk_AllocName (count * sizeof(hnode_t), "fasthull"));
+	dclipnode_t	*in = hull->clipnodes;
+	mplane_t	*plane;
+
+	hull->fast = out;
+	for (i=0 ; i<count ; i++, in++, out++)
+	{
+		plane = hull->planes + in->planenum;
+		out->dist = plane->fdist;
+		out->type = plane->type;
+		out->planenum = in->planenum;
+		out->children[0] = in->children[0];
+		out->children[1] = in->children[1];
+	}
+}
+#else
 model_t	mod_known[MAX_MOD_KNOWN];
+#endif
 int		mod_numknown;
 
 // values for model_t's needload
@@ -53,6 +97,9 @@ Mod_Init
 void Mod_Init (void)
 {
 	memset (mod_novis, 0xff, sizeof(mod_novis));
+#ifdef SATURN_PORT
+	mod_known = CACHED (Hunk_AllocName (MAX_MOD_KNOWN * sizeof(model_t), "models"));
+#endif
 }
 
 /*
@@ -190,6 +237,10 @@ void Mod_ClearAll (void)
 	model_t	*mod;
 
 
+	#ifdef SATURN_PORT
+	hot_used = 0;
+	CACHE_PURGE ();
+#endif
 	for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++) {
 		mod->needload = NL_UNREFERENCED;
 //FIX FOR CACHE_ALLOC ERRORS:
@@ -1076,6 +1127,10 @@ void Mod_LoadClipnodes (lump_t *l)
 		out->children[0] = LittleShort(in->children[0]);
 		out->children[1] = LittleShort(in->children[1]);
 	}
+#ifdef SATURN_PORT
+	Mod_FastHull (&loadmodel->hulls[1], count, 1);
+	loadmodel->hulls[2].fast = loadmodel->hulls[1].fast;
+#endif
 }
 
 /*
@@ -1115,6 +1170,9 @@ void Mod_MakeHull0 (void)
 				out->children[j] = child - loadmodel->nodes;
 		}
 	}
+#ifdef SATURN_PORT
+	Mod_FastHull (hull, count, 0);
+#endif
 }
 
 /*

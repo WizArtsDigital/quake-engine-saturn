@@ -254,6 +254,11 @@ static char sys_heap[SATURN_HEAP_BYTES] __attribute__ ((aligned (16)));
 
 #define MAX_HOST_ARGS 64
 
+/* The Saturn's renderer finishes its picture before the map goes away. There is none here. */
+void R_Sat_Stop (void)
+{
+}
+
 int main (int argc, char **argv)
 {
 	static quakeparms_t parms;

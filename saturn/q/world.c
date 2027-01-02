@@ -56,6 +56,9 @@ HULL BOXES
 static	hull_t		box_hull;
 static	dclipnode_t	box_clipnodes[6];
 static	mplane_t	box_planes[6];
+#ifdef SATURN_PORT
+static	hnode_t		box_fast[6];
+#endif
 
 /*
 ===================
@@ -91,6 +94,11 @@ void SV_InitBoxHull (void)
 		box_planes[i].normal[i>>1] = 1;
 #ifdef SATURN_PORT
 		box_planes[i].fnormal[i>>1] = FRAC_ONE;
+		box_hull.fast = box_fast;
+		box_fast[i].type = i>>1;
+		box_fast[i].planenum = i;
+		box_fast[i].children[0] = box_clipnodes[i].children[0];
+		box_fast[i].children[1] = box_clipnodes[i].children[1];
 #endif
 	}
 	
@@ -118,7 +126,7 @@ hull_t	*SV_HullForBox (vec3_t mins, vec3_t maxs)
 		int		i;
 
 		for (i=0 ; i<6 ; i++)
-			box_planes[i].fdist = FloatToFixed (box_planes[i].dist);
+			box_fast[i].dist = box_planes[i].fdist = FloatToFixed (box_planes[i].dist);
 	}
 #endif
 
@@ -512,25 +520,21 @@ along an axis (most of them) cost one subtract. The rest cost three multiplies.
 */
 static int SV_HullPointContentsFixed (hull_t *hull, int num, fixed_t *p)
 {
-	dclipnode_t	*node;
+	hnode_t		*fast = hull->fast, *node;
 	mplane_t	*plane;
 
 	while (num >= 0)
 	{
-#ifdef PARANOID
-		if (num < hull->firstclipnode || num > hull->lastclipnode)
-			Sys_Error ("SV_HullPointContents: bad node number");
-#endif
-
-		node = hull->clipnodes + num;
-		plane = hull->planes + node->planenum;
-
-		if (plane->type < 3)
-			num = node->children[p[plane->type] < plane->fdist];
+		node = fast + num;
+		if (node->type < 3)
+			num = node->children[p[node->type] < node->dist];
 		else
+		{
+			plane = hull->planes + node->planenum;
 			num = node->children[FracMul64 (plane->fnormal[0], p[0])
 				+ FracMul64 (plane->fnormal[1], p[1])
-				+ FracMul64 (plane->fnormal[2], p[2]) < plane->fdist];
+				+ FracMul64 (plane->fnormal[2], p[2]) < node->dist];
+		}
 	}
 
 	return num;
@@ -832,81 +836,105 @@ are kept in 64 bits because a point 32767 units out, measured along a diagonal
 plane, can pass what 32 bits of 16.16 can hold.
 ==================
 */
+// (a << 30) / b for 0 <= a <= b, b > 0
+static __inline__ int SV_Fraction (int a, int b)
+{
+#ifdef __sh__
+	*(volatile int *)0xFFFFFF00 = b;
+	*(volatile int *)0xFFFFFF10 = a >> 2;
+	*(volatile int *)0xFFFFFF14 = a << 30;		// starts the divider
+	return *(volatile int *)0xFFFFFF14;
+#else
+	return (int)(((fixed64_t)a << 30) / b);
+#endif
+}
+
 static qboolean SV_RecursiveHullCheckFixed (hull_t *hull, int num, frac_t p1f, frac_t p2f, fixed_t *p1, fixed_t *p2, fixedtrace_t *trace)
 {
-	dclipnode_t	*node;
+	hnode_t		*node;
 	mplane_t	*plane;
-	fixed64_t	t1, t2;
-	fixed64_t	frac;
+	int			t1, t2;			// a map is less than 8192 units wide: 16.16 holds all of this
+	int			frac;
 	int			i;
 	fixed_t		mid[3];
 	int			side;
 	frac_t		midf;
 
-// check for empty
-	if (num < 0)
+// walk down while the whole line is on one side
+	for (;;)
 	{
-		if (num != CONTENTS_SOLID)
+// check for empty
+		if (num < 0)
 		{
-			trace->allsolid = false;
-			if (num == CONTENTS_EMPTY)
-				trace->inopen = true;
+			if (num != CONTENTS_SOLID)
+			{
+				trace->allsolid = false;
+				if (num == CONTENTS_EMPTY)
+					trace->inopen = true;
+				else
+					trace->inwater = true;
+			}
 			else
-				trace->inwater = true;
+				trace->startsolid = true;
+			return true;		// empty
 		}
-		else
-			trace->startsolid = true;
-		return true;		// empty
-	}
 
-	if (num < hull->firstclipnode || num > hull->lastclipnode)
-		Sys_Error ("SV_RecursiveHullCheck: bad node number");
+		if (num > hull->lastclipnode)
+			Sys_Error ("SV_RecursiveHullCheck: bad node number");
 
 //
 // find the point distances
 //
-	node = hull->clipnodes + num;
-	plane = hull->planes + node->planenum;
+		node = hull->fast + num;
+		i = node->type;
+		if (i < 3)
+		{
+			t1 = p1[i] - node->dist;
+			t2 = p2[i] - node->dist;
+		}
+		else
+		{
+			plane = hull->planes + node->planenum;
+			t1 = FracMul64 (plane->fnormal[0], p1[0])
+				+ FracMul64 (plane->fnormal[1], p1[1])
+				+ FracMul64 (plane->fnormal[2], p1[2])
+				- node->dist;
+			t2 = FracMul64 (plane->fnormal[0], p2[0])
+				+ FracMul64 (plane->fnormal[1], p2[1])
+				+ FracMul64 (plane->fnormal[2], p2[2])
+				- node->dist;
+		}
 
-	if (plane->type < 3)
-	{
-		t1 = (fixed64_t)p1[plane->type] - plane->fdist;
-		t2 = (fixed64_t)p2[plane->type] - plane->fdist;
+		if (t1 >= 0 && t2 >= 0)
+			num = node->children[0];
+		else if (t1 < 0 && t2 < 0)
+			num = node->children[1];
+		else
+			break;
 	}
-	else
-	{
-		t1 = FracMul64 (plane->fnormal[0], p1[0])
-			+ FracMul64 (plane->fnormal[1], p1[1])
-			+ FracMul64 (plane->fnormal[2], p1[2])
-			- plane->fdist;
-		t2 = FracMul64 (plane->fnormal[0], p2[0])
-			+ FracMul64 (plane->fnormal[1], p2[1])
-			+ FracMul64 (plane->fnormal[2], p2[2])
-			- plane->fdist;
-	}
-
-	if (t1 >= 0 && t2 >= 0)
-		return SV_RecursiveHullCheckFixed (hull, node->children[0], p1f, p2f, p1, p2, trace);
-	if (t1 < 0 && t2 < 0)
-		return SV_RecursiveHullCheckFixed (hull, node->children[1], p1f, p2f, p1, p2, trace);
 
 // put the crosspoint FIXED_DIST_EPSILON units on the near side.
-// This is the one divide in the routine, and it only runs when the line
-// actually crosses a plane.
-	if (t1 < 0)
-		frac = ((t1 + FIXED_DIST_EPSILON) << FRAC_SHIFT) / (t1 - t2);
+	side = (t1 < 0);
+	if (side)
+	{
+		i = -t1 - FIXED_DIST_EPSILON;
+		t2 -= t1;
+	}
 	else
-		frac = ((t1 - FIXED_DIST_EPSILON) << FRAC_SHIFT) / (t1 - t2);
-	if (frac < 0)
+	{
+		i = t1 - FIXED_DIST_EPSILON;
+		t2 = t1 - t2;
+	}
+	if (i <= 0)
 		frac = 0;
-	if (frac > FRAC_ONE)
+	else if (i >= t2)
 		frac = FRAC_ONE;
+	else
+		frac = SV_Fraction (i, t2);
 
 	midf = p1f + (frac_t)(((fixed64_t)(p2f - p1f) * frac) >> FRAC_SHIFT);
 	for (i=0 ; i<3 ; i++)
 		mid[i] = p1[i] + (fixed_t)((((fixed64_t)p2[i] - p1[i]) * frac) >> FRAC_SHIFT);
-
-	side = (t1 < 0);
 
 // move up to the node
 	if (!SV_RecursiveHullCheckFixed (hull, node->children[side], p1f, midf, p1, mid, trace) )
@@ -923,7 +951,7 @@ static qboolean SV_RecursiveHullCheckFixed (hull_t *hull, int num, frac_t p1f, f
 //==================
 // the other side of the node is solid, this is the impact point
 //==================
-	trace->plane = plane;
+	trace->plane = hull->planes + node->planenum;
 	trace->side = side;
 
 	while (SV_HullPointContentsFixed (hull, hull->firstclipnode, mid)

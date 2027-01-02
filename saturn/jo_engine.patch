@@ -1,0 +1,143 @@
+--- a/jo_engine/fs.c
++++ b/jo_engine/fs.c
+@@ -137,7 +137,9 @@
+ # define JO_CD_COMMAND_SET_FILTER_CONNECTION (0x46)
+ # define JO_CD_COMMAND_RESET_SELECTOR       (0x48)
+ # define JO_CD_COMMAND_GET_SECTOR_NUMBER    (0x51)
++# define JO_CD_COMMAND_GET_SECTOR_INFO      (0x54)
+ # define JO_CD_COMMAND_SET_SECTOR_LENGTH    (0x60)
++# define JO_CD_COMMAND_DELETE_SECTOR        (0x62)
+ # define JO_CD_COMMAND_GET_THEN_DELETE      (0x63)
+ 
+ /** @brief Command register 1: command and 8 bits parameter */
+@@ -577,6 +579,52 @@
+     return (0);
+ }
+ 
++/** @brief Sectors dropped since the last good one (the wrong sectors of jo_cd_good_sectors()) */
++static unsigned int             __jo_cd_wrong_sectors = 0;
++/** @brief All the wrong sectors dropped since the start (0 on the emulators) */
++unsigned int                    __jo_cd_wrong_sector_total = 0;
++/** @brief More wrong sectors than this one after the other: the read is started again */
++# define JO_CD_WRONG_MAX                (24)
++
++/** @brief The sectors at the start of the partition that are the next ones of the current read
++ *  @param available Sectors in the partition (jo_cd_sector_count(), more than 0)
++ *  @param wanted Sectors wanted at most
++ *  @return Count of good sectors, 0 if none yet (a wrong one was dropped, or the CD block was busy), -1 if the read must
++ *  be started again
++ *  @remarks (Quake Engine Saturn port, 2027-01-01) A real drive does not stop at once: after a pause or a new play, the
++ *  sectors of the old read that were on their way still came in the partition, and were taken for the first ones of the new
++ *  read. The address of each sector is in its header: it is compared with the one expected.
++ */
++static int                      jo_cd_good_sectors(const int available, const unsigned int wanted)
++{
++    jo_cd_response              r;
++    unsigned int                n;
++    unsigned int                i;
++    int                         result;
++
++    n = JO_MIN((unsigned int)available, wanted);
++    for (JO_ZERO(i); i < n; ++i)
++    {
++        if ((result = jo_cd_command(JO_CD_CR1_VALUE(JO_CD_COMMAND_GET_SECTOR_INFO, 0), (unsigned short)i, JO_CD_PARTITION << 8, 0, 0, &r)) < 0)
++            return ((int)i);
++        if (JO_CD_STATUS_FAD(r.cr[0], r.cr[1]) != __jo_cd_play_next_fad + i)
++            break;
++    }
++    if (i > 0)
++    {
++        JO_ZERO(__jo_cd_wrong_sectors);
++        return ((int)i);
++    }
++    ++__jo_cd_wrong_sector_total;
++    if (++__jo_cd_wrong_sectors > JO_CD_WRONG_MAX)
++    {
++        JO_ZERO(__jo_cd_wrong_sectors);
++        return (-1);
++    }
++    jo_cd_command_done(JO_CD_CR1_VALUE(JO_CD_COMMAND_DELETE_SECTOR, 0), 0, JO_CD_PARTITION << 8, 1, JO_CD_HIRQ_EHST);
++    return (0);
++}
++
+ /** @brief Read sectors
+  *  @param fad First sector (frame address)
+  *  @param count Sector count
+@@ -660,9 +708,20 @@
+             continue;
+         }
+         JO_ZERO(timeout);
+-        n = (unsigned int)available;
+-        if (n > count - done)
+-            n = count - done;
++        if ((result = jo_cd_good_sectors(available, count - done)) <= 0)
++        {
++            if (result < 0 || jo_cd_read_lost(progress))
++            {
++                if (++restarts > JO_CD_READ_RESTARTS || jo_cd_start_read(fad + done, read_ahead_end - (fad + done)) < 0)
++                {
++                    jo_cd_stop_read();
++                    return (-1);
++                }
++                progress = jo_core_get_vblank_count();
++            }
++            continue;
++        }
++        n = (unsigned int)result;
+         if ((result = jo_cd_get_sectors(n, &buf, &bytes)) == JO_CD_WAITING &&
+             jo_core_get_vblank_count() - progress <= JO_CD_LOST_RETRY)
+             continue;
+@@ -723,7 +782,13 @@
+             return (-1);
+         if (available == 0)
+             return (0);
+-        n = JO_MIN((unsigned int)available, fad - __jo_cd_play_next_fad);
++        if ((result = jo_cd_good_sectors(available, fad - __jo_cd_play_next_fad)) <= 0)
++        {
++            if (result < 0)
++                jo_cd_stop_read();
++            return (0);
++        }
++        n = (unsigned int)result;
+         dropped = __jo_cd_sector_buffer;
+         JO_ZERO(__jo_cd_sector_buffer_dir_fad);
+         JO_ZERO(none);
+@@ -748,10 +813,14 @@
+             jo_cd_stop_read();
+         return (0);
+     }
++    if ((result = jo_cd_good_sectors(available, count)) <= 0)
++    {
++        if (result < 0)
++            jo_cd_stop_read();
++        return (0);
++    }
+     __jo_cd_take_vblank = jo_core_get_vblank_count();
+-    n = (unsigned int)available;
+-    if (n > count)
+-        n = count;
++    n = (unsigned int)result;
+     if ((result = jo_cd_get_sectors(n, &buf, &bytes)) == JO_CD_WAITING)
+         return (0);
+     if (result < 0)
+--- a/jo_engine/vdp1_command_pipeline.c
++++ b/jo_engine/vdp1_command_pipeline.c
+@@ -386,6 +386,8 @@
+ ** clear polygon of the table taken when it was changed (to restore before a redraw), the VBE bit set during this VBLANK
+ ** (JO_SHARED) */
+ static volatile unsigned int            __jo_vdp1_erase_lines;
++/** @brief The next picture covers the whole screen: no clear polygon */
++volatile int                            __jo_vdp1_no_clear = 0;
+ static bool                             __jo_vdp1_erase_measure = false;
+ /** @brief The VBLANK erase was measured for the screen mode (see __jo_vdp1_set_framerate_mode()) */
+ static bool                             __jo_vdp1_erase_measured = false;
+@@ -1501,7 +1503,8 @@
+         clear = offset;
+         erased = (int)JO_SHARED(__jo_vdp1_erase_lines);
+         clear_full = __jo_vdp1_dma_commands[JO_VDP1_DMA_CLEAR_COMMAND].ya;
+-        clear_top = erased > frame->system_clip_bottom ? JO_VDP1_CLEAR_SKIPPED : (short)(clear_full + erased);
++        // (Quake Engine Saturn port: the game covers the whole screen itself, the polygon cost 3.6 ms of each picture)
++        clear_top = erased > frame->system_clip_bottom || __jo_vdp1_no_clear ? JO_VDP1_CLEAR_SKIPPED : (short)(clear_full + erased);
+         jo_vdp1_dma_add(dma, &entries, &__jo_vdp1_dma_commands[JO_VDP1_DMA_CLEAR_COMMAND], offset, sizeof(jo_vdp1_command));
+         offset += sizeof(jo_vdp1_command);
+     }
